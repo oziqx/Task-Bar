@@ -1,0 +1,18 @@
+# User data & encrypted credentials (NEVER commit!)
+data/
+tasks.json
+settings.json
+
+# Build outputs
+*.exe
+*.dll
+*.pdb
+bin/
+obj/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vs/
+.vscode/
+*.user
