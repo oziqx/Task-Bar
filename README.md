@@ -2,19 +2,14 @@
 
 Windows 11 için ultra-hafif (~1–4 MB boşta bellek), her zaman elinin altında duran haftalık görev ve Jira yardımcı uygulaması.
 
-## Kurulum (Ekstra Program Gerekmez)
+## Kurulum (Tek Tıkla — Ekstra Program Gerekmez)
 
-### Seçenek 1 — En Kolay (Doğrudan `.exe` İndir)
-1. Sağ taraftaki **[Releases](https://github.com/oziqx/Task-Bar/releases)** sayfasından son sürümdeki **`TaskDock.exe`** dosyasını indir.
-2. İndirdiğin **`TaskDock.exe`** dosyasına çift tıkla — sağ üst köşenin biraz altında yüzen ikon hemen açılır.
-
-### Seçenek 2 — Kaynak Koddan Tek Tıkla Kurulum
 1. Bu sayfada **`Code → Download ZIP`** butonuna basıp dosyayı bir klasöre çıkar *(veya `git clone https://github.com/oziqx/Task-Bar.git`)*.
 2. Klasörün içindeki **`kur-ve-calistir.bat`** dosyasına çift tıkla.
-3. Windows'un yerleşik derleyicisiyle 1–2 saniyede `TaskDock.exe` otomatik oluşturulur ve uygulama açılır.
+3. Windows'un yerleşik derleyicisiyle 1–2 saniyede `TaskDock.exe` otomatik oluşturulur ve uygulama açılır *(sağ üst köşenin biraz altında yüzen ikon görünür)*.
+4. Sonraki kullanımlarda doğrudan oluşan **`TaskDock.exe`** dosyasına tıklayabilir veya panelden **Ayarlar → Windows ile otomatik başlat** seçeneğini açabilirsin.
 
 > **Not:** Node.js, Python veya .NET SDK kurmanıza gerek yoktur; Windows 10/11'de yerleşik bulunan `.NET Framework 4.8` altyapısını kullanır.
-> Windows açılınca otomatik başlamasını istersen paneli açıp **Ayarlar → Windows ile otomatik başlat** seçeneğini açabilirsin.
 
 ---
 
