@@ -2,6 +2,22 @@
 
 Windows 11 için ultra-hafif (~1–4 MB boşta bellek), her zaman elinin altında duran haftalık görev ve Jira yardımcı uygulaması.
 
+## Kurulum (Ekstra Program Gerekmez)
+
+### Seçenek 1 — En Kolay (Doğrudan `.exe` İndir)
+1. Sağ taraftaki **[Releases](https://github.com/oziqx/Task-Bar/releases)** sayfasından son sürümdeki **`TaskDock.exe`** dosyasını indir.
+2. İndirdiğin **`TaskDock.exe`** dosyasına çift tıkla — sağ üst köşenin biraz altında yüzen ikon hemen açılır.
+
+### Seçenek 2 — Kaynak Koddan Tek Tıkla Kurulum
+1. Bu sayfada **`Code → Download ZIP`** butonuna basıp dosyayı bir klasöre çıkar *(veya `git clone https://github.com/oziqx/Task-Bar.git`)*.
+2. Klasörün içindeki **`kur-ve-calistir.bat`** dosyasına çift tıkla.
+3. Windows'un yerleşik derleyicisiyle 1–2 saniyede `TaskDock.exe` otomatik oluşturulur ve uygulama açılır.
+
+> **Not:** Node.js, Python veya .NET SDK kurmanıza gerek yoktur; Windows 10/11'de yerleşik bulunan `.NET Framework 4.8` altyapısını kullanır.
+> Windows açılınca otomatik başlamasını istersen paneli açıp **Ayarlar → Windows ile otomatik başlat** seçeneğini açabilirsin.
+
+---
+
 ## Özellikler
 - **Sağ Kenar Yüzen İkon:** Sağ üst köşenin biraz altında, pencerelerin kapatma (`X`) tuşuna çarpmadan durur. Kalan açık görev sayısını rozet olarak gösterir, beklemede hafif saydamlaşır ve yukarı/aşağı sürüklenebilir.
 - **Kompakt Açılır Panel & Sabitleme:** İkona tıklayınca yumuşak animasyonla açılır, dışarı tıklayınca veya `Esc` ile kapanır. Üstteki iğne ikonuyla sabitlenebilir; kapanıp açıldığında yazdığın taslaklar veya açık sekmen kaybolmaz.
@@ -19,13 +35,14 @@ Windows 11 için ultra-hafif (~1–4 MB boşta bellek), her zaman elinin altınd
   - **Güvenlik:** API Token / PAT düz metin tutulmaz; Windows **DPAPI** (`ProtectedData`) ile yalnızca mevcut Windows oturumunun çözebileceği şekilde şifrelenir.
 - **Ayarlar & Sistem Tepsisi:** Windows ile otomatik başlatma, Koyu / Açık tema, beklemede saydamlık, konum sıfırlama ve sistem tepsisi kısayolları.
 
+---
+
 ## Jira Bağlantısı Kurulumu
 1. Paneli aç → üstteki **Ayarlar (dişli)** ikonuna tıkla → **Jira Bağlantısı** sekmesine geç.
 2. **Jira Cloud (`*.atlassian.net`):** `https://id.atlassian.com/manage-profile/security/api-tokens` üzerinden API token oluştur; URL, e-posta ve token'ı gir.
 3. **Jira Server / Data Center:** Jira profilindeki **Personal Access Tokens (PAT)** bölümünden token oluştur; PAT kullanıyorsan e-posta alanını boş bırakabilirsin.
 4. **Bağlantıyı Test Et** → **Kaydet & Eşitle** butonuna bas *(Proje Kodu alanı opsiyoneldir, otomatik algılanır)*.
 
-## Çalıştırma & Derleme
-- Doğrudan **`TaskDock.exe`** dosyasını çalıştırabilirsin (ekstra kurulum/runtime gerektirmez).
-- Kaynak kodda değişiklik yaparsan **`build.ps1`** scriptini PowerShell ile çalıştırarak Windows 11'in yerleşik C# derleyicisiyle saniyeler içinde yeniden derleyebilirsin.
-- Tüm lokal veriler uygulamanın yanındaki `data\` klasöründe (`tasks.json` ve `settings.json`) saklanır.
+## Veri Saklama
+- Tüm lokal görevler ve şifrelenmiş ayarlar uygulamanın yanındaki `data\` klasöründe (`tasks.json` ve `settings.json`) saklanır.
+- Kodda değişiklik yapıp yeniden derlemek için `build.ps1` veya `kur-ve-calistir.bat` dosyasını çalıştırabilirsin.
