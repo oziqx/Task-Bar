@@ -46,6 +46,7 @@ namespace TaskDock
         private readonly string _dataDir;
         private readonly string _tasksPath;
         private readonly string _settingsPath;
+        private readonly string _notificationsPath;
 
         public StorageService()
         {
@@ -57,6 +58,7 @@ namespace TaskDock
             _dataDir = Path.Combine(exeDir, "data");
             _tasksPath = Path.Combine(_dataDir, "tasks.json");
             _settingsPath = Path.Combine(_dataDir, "settings.json");
+            _notificationsPath = Path.Combine(_dataDir, "notifications.json");
             EnsureDirectory();
         }
 
@@ -107,6 +109,10 @@ namespace TaskDock
                             item.JiraKey = GetString(d, "JiraKey", "");
                             item.JiraStatus = GetString(d, "JiraStatus", "");
                             item.JiraUrl = GetString(d, "JiraUrl", "");
+                            item.JiraCommentCount = (int)Math.Round(GetDouble(d, "JiraCommentCount", -1));
+                            item.JiraLastCommentId = GetString(d, "JiraLastCommentId", "");
+                            item.JiraLastCommentAuthor = GetString(d, "JiraLastCommentAuthor", "");
+                            item.JiraLastCommentPreview = GetString(d, "JiraLastCommentPreview", "");
                             result.Add(item);
                         }
                         return result;
@@ -140,7 +146,11 @@ namespace TaskDock
                         sb.Append("\"CreatedAt\":").Append(MiniJson.Quote(t.CreatedAt)).Append(",");
                         sb.Append("\"JiraKey\":").Append(MiniJson.Quote(t.JiraKey)).Append(",");
                         sb.Append("\"JiraStatus\":").Append(MiniJson.Quote(t.JiraStatus)).Append(",");
-                        sb.Append("\"JiraUrl\":").Append(MiniJson.Quote(t.JiraUrl));
+                        sb.Append("\"JiraUrl\":").Append(MiniJson.Quote(t.JiraUrl)).Append(",");
+                        sb.Append("\"JiraCommentCount\":").Append(t.JiraCommentCount).Append(",");
+                        sb.Append("\"JiraLastCommentId\":").Append(MiniJson.Quote(t.JiraLastCommentId)).Append(",");
+                        sb.Append("\"JiraLastCommentAuthor\":").Append(MiniJson.Quote(t.JiraLastCommentAuthor)).Append(",");
+                        sb.Append("\"JiraLastCommentPreview\":").Append(MiniJson.Quote(t.JiraLastCommentPreview));
                         sb.Append("}");
                     }
                 }
@@ -173,8 +183,9 @@ namespace TaskDock
                         s.JiraTokenProtected = GetString(d, "JiraTokenProtected", "");
                         s.JiraProjectKey = GetString(d, "JiraProjectKey", "");
                         s.JiraIssueType = GetString(d, "JiraIssueType", "Task");
-                        s.JiraSyncMinutes = (int)Math.Max(1, Math.Round(GetDouble(d, "JiraSyncMinutes", 5)));
+                        s.JiraSyncMinutes = (int)Math.Max(1, Math.Round(GetDouble(d, "JiraSyncMinutes", 3)));
                         s.CollapsedSections = GetString(d, "CollapsedSections", "In Progress,In Review,Done");
+                        s.JiraPopupAlerts = GetBool(d, "JiraPopupAlerts", true);
                         return s;
                     }
                 }
@@ -206,9 +217,74 @@ namespace TaskDock
                 sb.Append("\"JiraProjectKey\":").Append(MiniJson.Quote(s.JiraProjectKey)).Append(",");
                 sb.Append("\"JiraIssueType\":").Append(MiniJson.Quote(s.JiraIssueType)).Append(",");
                 sb.Append("\"JiraSyncMinutes\":").Append(s.JiraSyncMinutes).Append(",");
-                sb.Append("\"CollapsedSections\":").Append(MiniJson.Quote(s.CollapsedSections));
+                sb.Append("\"CollapsedSections\":").Append(MiniJson.Quote(s.CollapsedSections)).Append(",");
+                sb.Append("\"JiraPopupAlerts\":").Append(s.JiraPopupAlerts ? "true" : "false");
                 sb.Append("}");
                 File.WriteAllText(_settingsPath, sb.ToString(), Encoding.UTF8);
+            }
+            catch { }
+        }
+
+        public List<JiraNotification> LoadNotifications()
+        {
+            List<JiraNotification> result = new List<JiraNotification>();
+            try
+            {
+                if (!File.Exists(_notificationsPath)) return result;
+                string json = File.ReadAllText(_notificationsPath, Encoding.UTF8);
+                Dictionary<string, object> root = MiniJson.Deserialize(json) as Dictionary<string, object>;
+                if (root == null || !root.ContainsKey("Notifications")) return result;
+                List<object> list = root["Notifications"] as List<object>;
+                if (list == null) return result;
+
+                foreach (object obj in list)
+                {
+                    Dictionary<string, object> d = obj as Dictionary<string, object>;
+                    if (d == null) continue;
+                    JiraNotification n = new JiraNotification();
+                    n.Id = GetString(d, "Id", n.Id);
+                    n.Type = GetString(d, "Type", "status");
+                    n.JiraKey = GetString(d, "JiraKey", "");
+                    n.JiraUrl = GetString(d, "JiraUrl", "");
+                    n.Title = GetString(d, "Title", "");
+                    n.Message = GetString(d, "Message", "");
+                    n.Timestamp = GetString(d, "Timestamp", n.Timestamp);
+                    n.IsRead = GetBool(d, "IsRead", false);
+                    result.Add(n);
+                }
+            }
+            catch { }
+            return result;
+        }
+
+        public void SaveNotifications(List<JiraNotification> items)
+        {
+            try
+            {
+                EnsureDirectory();
+                StringBuilder sb = new StringBuilder();
+                sb.Append("{\"Notifications\":[");
+                if (items != null)
+                {
+                    int limit = Math.Min(items.Count, 50);
+                    for (int i = 0; i < limit; i++)
+                    {
+                        if (i > 0) sb.Append(",");
+                        JiraNotification n = items[i];
+                        sb.Append("{");
+                        sb.Append("\"Id\":").Append(MiniJson.Quote(n.Id)).Append(",");
+                        sb.Append("\"Type\":").Append(MiniJson.Quote(n.Type)).Append(",");
+                        sb.Append("\"JiraKey\":").Append(MiniJson.Quote(n.JiraKey)).Append(",");
+                        sb.Append("\"JiraUrl\":").Append(MiniJson.Quote(n.JiraUrl)).Append(",");
+                        sb.Append("\"Title\":").Append(MiniJson.Quote(n.Title)).Append(",");
+                        sb.Append("\"Message\":").Append(MiniJson.Quote(n.Message)).Append(",");
+                        sb.Append("\"Timestamp\":").Append(MiniJson.Quote(n.Timestamp)).Append(",");
+                        sb.Append("\"IsRead\":").Append(n.IsRead ? "true" : "false");
+                        sb.Append("}");
+                    }
+                }
+                sb.Append("]}");
+                File.WriteAllText(_notificationsPath, sb.ToString(), Encoding.UTF8);
             }
             catch { }
         }

@@ -15,6 +15,7 @@ namespace TaskDock
         private float _dpi = 1.0f;
 
         private int _pendingCount;
+        private int _unreadNotifCount;
         private bool _isPanelOpen;
         private bool _isHovered;
         private bool _isPressed;
@@ -160,6 +161,13 @@ namespace TaskDock
         {
             if (_pendingCount == pendingCount && IsHandleCreated) return;
             _pendingCount = pendingCount;
+            RenderLayeredOrb();
+        }
+
+        public void UpdateNotificationBadge(int unreadCount)
+        {
+            if (_unreadNotifCount == unreadCount && IsHandleCreated) return;
+            _unreadNotifCount = unreadCount;
             RenderLayeredOrb();
         }
 
@@ -405,6 +413,26 @@ namespace TaskDock
                             {
                                 g.DrawString(text, badgeFont, white, new RectangleF(badgeRect.X, badgeRect.Y + Sf(0.5f), badgeRect.Width, badgeRect.Height), sf);
                             }
+                        }
+                    }
+
+                    // Unread Jira notification alert badge at top-right of the orb
+                    if (_unreadNotifCount > 0)
+                    {
+                        string nText = _unreadNotifCount > 9 ? "9+" : _unreadNotifCount.ToString();
+                        using (Font nFont = new Font("Segoe UI", 7.2f, FontStyle.Bold))
+                        {
+                            float nh = Sf(17f);
+                            float nw = _unreadNotifCount > 9 ? Sf(22f) : nh;
+                            RectangleF nRect = new RectangleF(Width - nw - Sf(4f), Sf(4f), nw, nh);
+                            using (SolidBrush alertBrush = new SolidBrush(_theme.Danger))
+                                UiHelpers.FillRoundedRect(g, alertBrush, nRect, nh / 2f);
+                            using (Pen ringPen = new Pen(_theme.OrbBg, Sf(1.5f)))
+                                UiHelpers.DrawRoundedRect(g, ringPen, nRect, nh / 2f);
+
+                            StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                            using (SolidBrush white = new SolidBrush(Color.White))
+                                g.DrawString(nText, nFont, white, new RectangleF(nRect.X, nRect.Y + Sf(0.5f), nRect.Width, nRect.Height), sf);
                         }
                     }
                 }

@@ -24,7 +24,8 @@ Windows 11 için ultra-hafif (~1–4 MB boşta bellek), her zaman elinin altınd
   - **Lokal görevler:** Başlık, notlar, öncelik (`Düşük` / `Orta` / `Yüksek`) ve gün (`Genel`, `Pzt`–`Cum`) anında düzenlenip otomatik kaydedilir.
   - **Jira görevleri:** Başlık ve açıklamayı düzenleyip **`Jira'ya Kaydet`** diyebilir, canlı **`JIRA DURUMU`** butonlarıyla statü değiştirebilir, checkbox ile `Done`'a çekebilir veya **`Jira'da Aç ↗`** ile tarayıcıda açabilirsin.
 - **Çift Yönlü Jira Entegrasyonu (Cloud + Server / Data Center):**
-  - Sana atanmış görevleri 5 dakikada bir arka planda (ekranı dondurmadan) eşitler; üstteki `↻` ikonuyla manuel yenilenebilir.
+  - Sana atanmış görevleri 3 dakikada bir arka planda (ekranı dondurmadan) eşitler; üstteki `↻` ikonuyla manuel yenilenebilir.
+  - **Jira Bildirim Kutusu (`🔔`):** Görevine yeni bir yorum/mesaj geldiğinde, görevin kolonu/statüsü değiştiğinde veya sana yeni bir görev atandığında hem yüzen ikonda kırmızı bildirim rozeti hem de paneldeki zil ikonunda okunmamış sayısı görünür *(istersen Windows sağ alt popup uyarısıyla)*. Zile tıklayıp tüm bildirimleri listeleyebilir, bir bildirime tıklayınca doğrudan ilgili göreve gidebilirsin.
   - Yeni görev eklerken **`Lokal`** veya **`Jira`** seçimi sorar.
   - **Otomatik Proje Algılama:** Proje kodunu boş bıraksan bile çalıştığın Jira projesini ve görev tipini otomatik algılar; yeni görevler Jira'da otomatik sıradaki ID ile sana atanmış şekilde açılır.
   - **Güvenlik:** API Token / PAT düz metin tutulmaz; Windows **DPAPI** (`ProtectedData`) ile yalnızca mevcut Windows oturumunun çözebileceği şekilde şifrelenir.

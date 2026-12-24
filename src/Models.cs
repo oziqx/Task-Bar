@@ -18,6 +18,10 @@ namespace TaskDock
         public string JiraKey { get; set; }
         public string JiraStatus { get; set; }
         public string JiraUrl { get; set; }
+        public int JiraCommentCount { get; set; }
+        public string JiraLastCommentId { get; set; }
+        public string JiraLastCommentAuthor { get; set; }
+        public string JiraLastCommentPreview { get; set; }
 
         public bool IsJira
         {
@@ -36,6 +40,34 @@ namespace TaskDock
             JiraKey = "";
             JiraStatus = "";
             JiraUrl = "";
+            JiraCommentCount = -1; // -1 means not yet snapshotted
+            JiraLastCommentId = "";
+            JiraLastCommentAuthor = "";
+            JiraLastCommentPreview = "";
+        }
+    }
+
+    public class JiraNotification
+    {
+        public string Id { get; set; }
+        public string Type { get; set; } // "comment", "status", "assigned"
+        public string JiraKey { get; set; }
+        public string JiraUrl { get; set; }
+        public string Title { get; set; }
+        public string Message { get; set; }
+        public string Timestamp { get; set; }
+        public bool IsRead { get; set; }
+
+        public JiraNotification()
+        {
+            Id = Guid.NewGuid().ToString("N");
+            Type = "status";
+            JiraKey = "";
+            JiraUrl = "";
+            Title = "";
+            Message = "";
+            Timestamp = DateTime.Now.ToString("dd MMM, HH:mm");
+            IsRead = false;
         }
     }
 
@@ -64,6 +96,7 @@ namespace TaskDock
         public string JiraIssueType { get; set; }
         public int JiraSyncMinutes { get; set; }
         public string CollapsedSections { get; set; } // comma-separated collapsed section names
+        public bool JiraPopupAlerts { get; set; }
 
         public AppSettings()
         {
@@ -79,8 +112,9 @@ namespace TaskDock
             JiraTokenProtected = "";
             JiraProjectKey = "";
             JiraIssueType = "Task";
-            JiraSyncMinutes = 5;
+            JiraSyncMinutes = 3;
             CollapsedSections = "In Progress,In Review,Done";
+            JiraPopupAlerts = true;
         }
 
         public bool HasJiraCredentials()

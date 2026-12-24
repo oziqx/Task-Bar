@@ -166,6 +166,29 @@ namespace TaskDock
             }
         }
 
+        public static void DrawBellIcon(Graphics g, RectangleF r, Color color)
+        {
+            float cx = r.X + r.Width / 2f;
+            float cy = r.Y + r.Height / 2f;
+            float s = r.Width * 0.36f;
+            using (Pen p = new Pen(color, Math.Max(1.5f, r.Width * 0.085f)))
+            {
+                p.StartCap = LineCap.Round;
+                p.EndCap = LineCap.Round;
+                p.LineJoin = LineJoin.Round;
+
+                // Bell dome
+                RectangleF dome = new RectangleF(cx - s * 0.78f, cy - s * 0.88f, s * 1.56f, s * 1.56f);
+                g.DrawArc(p, dome, 180, 180);
+                // Bell sides & flare
+                g.DrawLine(p, cx - s * 0.78f, cy - s * 0.10f, cx - s * 0.96f, cy + s * 0.56f);
+                g.DrawLine(p, cx + s * 0.78f, cy - s * 0.10f, cx + s * 0.96f, cy + s * 0.56f);
+                g.DrawLine(p, cx - s * 0.96f, cy + s * 0.56f, cx + s * 0.96f, cy + s * 0.56f);
+                // Clapper
+                g.DrawArc(p, new RectangleF(cx - s * 0.28f, cy + s * 0.44f, s * 0.56f, s * 0.48f), 0, 180);
+            }
+        }
+
         public static void DrawChevron(Graphics g, PointF center, float size, Color color, bool expanded)
         {
             float s = size * 0.5f;

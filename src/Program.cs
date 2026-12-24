@@ -119,6 +119,19 @@ namespace TaskDock
                 RefreshBadge();
             };
 
+            _panelWindow.NotificationsChanged += delegate
+            {
+                _triggerWindow.UpdateNotificationBadge(_panelWindow.GetUnreadNotificationCount());
+            };
+
+            _panelWindow.NewNotificationArrived += delegate(string title, string body)
+            {
+                if (_trayIcon != null)
+                {
+                    _trayIcon.ShowBalloonTip(4500, title, body, ToolTipIcon.Info);
+                }
+            };
+
             _panelWindow.SettingsChanged += delegate
             {
                 _triggerWindow.ApplyTheme(_settings.DarkTheme);
@@ -171,6 +184,7 @@ namespace TaskDock
                 if (!_tasks[i].IsCompleted) pending++;
             }
             _triggerWindow.UpdateBadge(pending);
+            _triggerWindow.UpdateNotificationBadge(_panelWindow.GetUnreadNotificationCount());
             if (_trayIcon != null)
             {
                 _trayIcon.Text = pending == 0

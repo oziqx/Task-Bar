@@ -198,7 +198,7 @@ namespace TaskDock
             if (IsCloud(s))
             {
                 string body = "{\"jql\":" + MiniJson.Quote(jql) +
-                              ",\"maxResults\":60,\"fields\":[\"summary\",\"description\",\"status\",\"priority\",\"updated\"]}";
+                              ",\"maxResults\":60,\"fields\":[\"summary\",\"description\",\"status\",\"priority\",\"updated\",\"comment\"]}";
                 try
                 {
                     resp = SendRequest(s, "POST", "/rest/api/3/search/jql", body);
@@ -207,13 +207,13 @@ namespace TaskDock
                 {
                     // Fallback to v2 search if instance expects legacy search endpoint
                     string q = Uri.EscapeDataString(jql);
-                    resp = SendRequest(s, "GET", "/rest/api/2/search?jql=" + q + "&maxResults=60&fields=summary,description,status,priority,updated", null);
+                    resp = SendRequest(s, "GET", "/rest/api/2/search?jql=" + q + "&maxResults=60&fields=summary,description,status,priority,updated,comment", null);
                 }
             }
             else
             {
                 string q = Uri.EscapeDataString(jql);
-                resp = SendRequest(s, "GET", "/rest/api/2/search?jql=" + q + "&maxResults=60&fields=summary,description,status,priority,updated", null);
+                resp = SendRequest(s, "GET", "/rest/api/2/search?jql=" + q + "&maxResults=60&fields=summary,description,status,priority,updated,comment", null);
             }
 
             List<TaskItem> result = new List<TaskItem>();
@@ -258,6 +258,35 @@ namespace TaskDock
 
                 string updated = DictStr(fields, "updated", "");
                 item.CreatedAt = FormatJiraDate(updated);
+
+                // Latest comment snapshot for change notifications
+                item.JiraCommentCount = 0;
+                Dictionary<string, object> commentWrap = fields.ContainsKey("comment") ? fields["comment"] as Dictionary<string, object> : null;
+                if (commentWrap != null)
+                {
+                    object totObj;
+                    if (commentWrap.TryGetValue("total", out totObj) && totObj != null)
+                    {
+                        double totNum;
+                        if (double.TryParse(totObj.ToString(), out totNum)) item.JiraCommentCount = (int)Math.Round(totNum);
+                    }
+
+                    List<object> commentsArr = commentWrap.ContainsKey("comments") ? commentWrap["comments"] as List<object> : null;
+                    if (commentsArr != null && commentsArr.Count > 0)
+                    {
+                        if (item.JiraCommentCount == 0) item.JiraCommentCount = commentsArr.Count;
+                        Dictionary<string, object> lastC = commentsArr[commentsArr.Count - 1] as Dictionary<string, object>;
+                        if (lastC != null)
+                        {
+                            item.JiraLastCommentId = DictStr(lastC, "id", "");
+                            Dictionary<string, object> authorDict = lastC.ContainsKey("author") ? lastC["author"] as Dictionary<string, object> : null;
+                            item.JiraLastCommentAuthor = authorDict != null ? DictStr(authorDict, "displayName", DictStr(authorDict, "name", "Birisi")) : "Birisi";
+                            string rawBody = ExtractDescriptionText(lastC.ContainsKey("body") ? lastC["body"] : null);
+                            rawBody = rawBody.Replace("\r", " ").Replace("\n", " ").Trim();
+                            item.JiraLastCommentPreview = rawBody.Length > 100 ? rawBody.Substring(0, 97) + "..." : rawBody;
+                        }
+                    }
+                }
 
                 result.Add(item);
             }

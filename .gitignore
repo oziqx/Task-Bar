@@ -2,6 +2,7 @@
 data/
 tasks.json
 settings.json
+notifications.json
 
 # Build outputs
 *.exe

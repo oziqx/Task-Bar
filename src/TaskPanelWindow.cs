@@ -15,12 +15,15 @@ namespace TaskDock
         private readonly StorageService _storage;
         private readonly AppSettings _settings;
         private readonly List<TaskItem> _tasks;
+        private readonly List<JiraNotification> _notifications;
+        private string _jiraCurrentUserDisplayName = "";
         private ThemePalette _theme;
         private float _dpi = 1.0f;
 
         private string _activeFilter = "all"; // "all", "pending", "jira", "local", "done"
         private string _expandedTaskId = null;
         private bool _isSettingsView = false;
+        private bool _isNotificationsView = false;
         private int _settingsTab = 0; // 0 = Genel, 1 = Jira
         private DateTime _lastDeactivatedUtc = DateTime.MinValue;
 
@@ -66,11 +69,12 @@ namespace TaskDock
         private Font _fontBtn;
 
         // Header hitboxes
+        private Rectangle _bellBtnRect;
         private Rectangle _syncBtnRect;
         private Rectangle _pinBtnRect;
         private Rectangle _settingsBtnRect;
         private Rectangle _closeBtnRect;
-        private int _hoveredHeaderBtn = -1; // 0=pin, 1=settings, 2=close, 3=sync
+        private int _hoveredHeaderBtn = -1; // 0=pin, 1=settings, 2=close, 3=sync, 4=bell
 
         // Quick Add & Filter
         private Rectangle _quickAddBoxRect;
@@ -102,6 +106,12 @@ namespace TaskDock
         // Settings canvas + Jira form inputs
         private DoubleBufferedPanel _settingsCanvas;
         private readonly List<HitArea> _settingsHits = new List<HitArea>();
+
+        // Notifications inbox canvas
+        private DoubleBufferedPanel _notificationsCanvas;
+        private int _notifScrollOffset = 0;
+        private int _notifContentHeight = 0;
+        private readonly List<HitArea> _notifHits = new List<HitArea>();
         private TextBox _jiraUrlBox;
         private TextBox _jiraEmailBox;
         private TextBox _jiraTokenBox;
@@ -113,6 +123,8 @@ namespace TaskDock
 
         public event Action TasksChanged;
         public event Action SettingsChanged;
+        public event Action NotificationsChanged;
+        public event Action<string, string> NewNotificationArrived;
         public event Action ResetPositionRequested;
         public event Action ExitRequested;
         public event Action<bool> OpenStateChanged;
@@ -149,6 +161,7 @@ namespace TaskDock
             _storage = storage;
             _settings = settings;
             _tasks = tasks;
+            _notifications = _storage.LoadNotifications();
             _theme = ThemePalette.Create(settings.DarkTheme);
             LoadCollapsedSectionsFromSettings();
 
@@ -267,13 +280,14 @@ namespace TaskDock
 
         private void BuildControlsOnce()
         {
-            // Header buttons (right to left: Close, Settings, Pin, Sync)
+            // Header buttons (right to left: Close, Settings, Pin, Sync, Bell)
             int btnSz = S(28);
             int topY = S(15);
             _closeBtnRect = new Rectangle(Width - S(16) - btnSz, topY, btnSz, btnSz);
             _settingsBtnRect = new Rectangle(_closeBtnRect.Left - S(4) - btnSz, topY, btnSz, btnSz);
             _pinBtnRect = new Rectangle(_settingsBtnRect.Left - S(4) - btnSz, topY, btnSz, btnSz);
             _syncBtnRect = new Rectangle(_pinBtnRect.Left - S(4) - btnSz, topY, btnSz, btnSz);
+            _bellBtnRect = new Rectangle(_syncBtnRect.Left - S(4) - btnSz, topY, btnSz, btnSz);
 
             // Quick add box
             _quickAddBoxRect = new Rectangle(S(16), S(78), Width - S(32), S(38));
@@ -373,6 +387,17 @@ namespace TaskDock
             _settingsCanvas.Controls.Add(_jiraTypeBox);
             Controls.Add(_settingsCanvas);
 
+            // Notifications canvas
+            _notificationsCanvas = new DoubleBufferedPanel();
+            _notificationsCanvas.Location = new Point(0, S(68));
+            _notificationsCanvas.Size = new Size(Width, Height - S(76));
+            _notificationsCanvas.Visible = false;
+            _notificationsCanvas.Paint += OnNotificationsCanvasPaint;
+            _notificationsCanvas.MouseDown += OnNotificationsCanvasMouseDown;
+            _notificationsCanvas.MouseMove += OnNotificationsCanvasMouseMove;
+            _notificationsCanvas.MouseWheel += OnNotificationsCanvasMouseWheel;
+            Controls.Add(_notificationsCanvas);
+
             UpdateTaskCanvasBounds();
         }
 
@@ -402,12 +427,23 @@ namespace TaskDock
             return (DateTime.UtcNow - _lastDeactivatedUtc).TotalMilliseconds < 280;
         }
 
+        public int GetUnreadNotificationCount()
+        {
+            int c = 0;
+            for (int i = 0; i < _notifications.Count; i++)
+            {
+                if (!_notifications[i].IsRead) c++;
+            }
+            return c;
+        }
+
         public void ShowNearTrigger(Form trigger, bool openSettings)
         {
             _trimTimer.Stop();
             if (openSettings)
             {
                 _isSettingsView = true;
+                _isNotificationsView = false;
             }
             SwitchViewVisibility();
 
@@ -460,6 +496,7 @@ namespace TaskDock
             _taskCanvas.Invalidate();
             _inlineEditor.Invalidate();
             _settingsCanvas.Invalidate();
+            _notificationsCanvas.Invalidate();
         }
 
         private void ApplyThemeToControls()
@@ -467,6 +504,7 @@ namespace TaskDock
             BackColor = _theme.PanelBg;
             _taskCanvas.BackColor = _theme.PanelBg;
             _settingsCanvas.BackColor = _theme.PanelBg;
+            _notificationsCanvas.BackColor = _theme.PanelBg;
             _inlineEditor.BackColor = _theme.CardExpandedBg;
 
             _quickAddInput.BackColor = _theme.InputBg;
@@ -488,13 +526,16 @@ namespace TaskDock
 
         private void SwitchViewVisibility()
         {
-            _quickAddInput.Visible = !_isSettingsView;
-            _taskCanvas.Visible = !_isSettingsView;
+            bool showTasks = !_isSettingsView && !_isNotificationsView;
+            _quickAddInput.Visible = showTasks;
+            _taskCanvas.Visible = showTasks;
             _settingsCanvas.Visible = _isSettingsView;
+            _notificationsCanvas.Visible = _isNotificationsView;
             UpdateJiraInputsVisibility();
-            if (!_isSettingsView) UpdateTaskCanvasBounds();
+            if (showTasks) UpdateTaskCanvasBounds();
             Invalidate();
             if (_isSettingsView) _settingsCanvas.Invalidate();
+            else if (_isNotificationsView) _notificationsCanvas.Invalidate();
             else _taskCanvas.Invalidate();
         }
 
@@ -576,16 +617,36 @@ namespace TaskDock
             if (!silentIfUnconfigured) ShowStatus("Jira görevleri senkronize ediliyor...", false);
 
             AppSettings snap = CloneSettingsForAsync();
+            bool needUserName = string.IsNullOrEmpty(_jiraCurrentUserDisplayName);
             ThreadPool.QueueUserWorkItem(delegate
             {
                 try
                 {
+                    string fetchedMe = _jiraCurrentUserDisplayName;
+                    if (needUserName)
+                    {
+                        try
+                        {
+                            JiraUserInfo me = JiraService.TestConnection(snap);
+                            if (me != null && !string.IsNullOrEmpty(me.DisplayName)) fetchedMe = me.DisplayName;
+                        }
+                        catch { }
+                    }
+
                     List<TaskItem> remote = JiraService.FetchAssignedIssues(snap);
                     RunOnUi(delegate
                     {
                         _isSyncingJira = false;
-                        MergeJiraTasks(remote);
-                        ShowStatus("Jira senkronize edildi (" + remote.Count + " görev) · " + DateTime.Now.ToString("HH:mm"), false);
+                        if (!string.IsNullOrEmpty(fetchedMe)) _jiraCurrentUserDisplayName = fetchedMe;
+                        int newAlertCount = MergeJiraTasks(remote);
+                        if (newAlertCount > 0)
+                        {
+                            ShowStatus("Jira: " + newAlertCount + " yeni bildirim var!", false);
+                        }
+                        else if (!silentIfUnconfigured)
+                        {
+                            ShowStatus("Jira senkronize edildi (" + remote.Count + " görev) · " + DateTime.Now.ToString("HH:mm"), false);
+                        }
                     });
                 }
                 catch (Exception ex)
@@ -593,14 +654,110 @@ namespace TaskDock
                     RunOnUi(delegate
                     {
                         _isSyncingJira = false;
-                        ShowStatus("Jira sync hatası: " + ShortenError(ex.Message), true);
+                        if (!silentIfUnconfigured)
+                        {
+                            ShowStatus("Jira sync hatası: " + ShortenError(ex.Message), true);
+                        }
                     });
                 }
             });
         }
 
-        private void MergeJiraTasks(List<TaskItem> remoteIssues)
+        private int MergeJiraTasks(List<TaskItem> remoteIssues)
         {
+            // Snapshot previous Jira tasks by JiraKey for accurate change detection
+            Dictionary<string, TaskItem> oldByKey = new Dictionary<string, TaskItem>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < _tasks.Count; i++)
+            {
+                if (_tasks[i].IsJira)
+                {
+                    oldByKey[_tasks[i].JiraKey] = _tasks[i];
+                }
+            }
+
+            bool hadPreviousJiraSnapshot = oldByKey.Count > 0;
+            List<JiraNotification> newlyDetected = new List<JiraNotification>();
+
+            for (int i = 0; i < remoteIssues.Count; i++)
+            {
+                TaskItem rem = remoteIssues[i];
+                TaskItem old;
+                if (oldByKey.TryGetValue(rem.JiraKey, out old))
+                {
+                    // 1. Detect column / status change
+                    if (!string.IsNullOrEmpty(old.JiraStatus) && !string.IsNullOrEmpty(rem.JiraStatus) &&
+                        !string.Equals(old.JiraStatus.Trim(), rem.JiraStatus.Trim(), StringComparison.OrdinalIgnoreCase))
+                    {
+                        JiraNotification n = new JiraNotification();
+                        n.Type = "status";
+                        n.JiraKey = rem.JiraKey;
+                        n.JiraUrl = rem.JiraUrl;
+                        n.Title = rem.JiraKey + " · Kolon değişti";
+                        n.Message = old.JiraStatus + " → " + rem.JiraStatus + " · " + rem.Title;
+                        newlyDetected.Add(n);
+                    }
+
+                    // 2. Detect new comment / message (skip if first baseline snapshot or written by current user)
+                    bool hadCommentBaseline = (old.JiraCommentCount >= 0);
+                    bool commentChanged = hadCommentBaseline &&
+                        !string.IsNullOrEmpty(rem.JiraLastCommentId) &&
+                        !string.Equals(old.JiraLastCommentId ?? "", rem.JiraLastCommentId, StringComparison.Ordinal) &&
+                        rem.JiraCommentCount >= old.JiraCommentCount;
+
+                    if (commentChanged)
+                    {
+                        bool isOwnComment = !string.IsNullOrEmpty(_jiraCurrentUserDisplayName) &&
+                            string.Equals(rem.JiraLastCommentAuthor ?? "", _jiraCurrentUserDisplayName, StringComparison.OrdinalIgnoreCase);
+
+                        if (!isOwnComment)
+                        {
+                            string who = string.IsNullOrEmpty(rem.JiraLastCommentAuthor) ? "Birisi" : rem.JiraLastCommentAuthor;
+                            JiraNotification n = new JiraNotification();
+                            n.Type = "comment";
+                            n.JiraKey = rem.JiraKey;
+                            n.JiraUrl = rem.JiraUrl;
+                            n.Title = rem.JiraKey + " · " + who + " mesaj yazdı";
+                            n.Message = string.IsNullOrEmpty(rem.JiraLastCommentPreview) ? rem.Title : rem.JiraLastCommentPreview;
+                            newlyDetected.Add(n);
+                        }
+                    }
+                }
+                else if (hadPreviousJiraSnapshot && !rem.IsCompleted)
+                {
+                    // 3. Newly assigned Jira task
+                    JiraNotification n = new JiraNotification();
+                    n.Type = "assigned";
+                    n.JiraKey = rem.JiraKey;
+                    n.JiraUrl = rem.JiraUrl;
+                    n.Title = rem.JiraKey + " · Sana yeni görev atandı";
+                    n.Message = rem.Title + (string.IsNullOrEmpty(rem.JiraStatus) ? "" : " (" + rem.JiraStatus + ")");
+                    newlyDetected.Add(n);
+                }
+            }
+
+            if (newlyDetected.Count > 0)
+            {
+                for (int i = newlyDetected.Count - 1; i >= 0; i--)
+                {
+                    _notifications.Insert(0, newlyDetected[i]);
+                }
+                while (_notifications.Count > 50) _notifications.RemoveAt(_notifications.Count - 1);
+                _storage.SaveNotifications(_notifications);
+                if (NotificationsChanged != null) NotificationsChanged();
+
+                if (_settings.JiraPopupAlerts && NewNotificationArrived != null)
+                {
+                    if (newlyDetected.Count == 1)
+                    {
+                        NewNotificationArrived(newlyDetected[0].Title, newlyDetected[0].Message);
+                    }
+                    else
+                    {
+                        NewNotificationArrived("TaskDock · " + newlyDetected.Count + " yeni Jira bildirimi", newlyDetected[0].Title + " ve diğerleri");
+                    }
+                }
+            }
+
             // Keep all local tasks untouched; replace/update Jira tasks with fresh remote list
             List<TaskItem> merged = new List<TaskItem>();
             for (int i = 0; i < remoteIssues.Count; i++)
@@ -637,6 +794,8 @@ namespace TaskDock
             RebuildTaskLayouts();
             Invalidate();
             _taskCanvas.Invalidate();
+            if (_isNotificationsView) _notificationsCanvas.Invalidate();
+            return newlyDetected.Count;
         }
 
         private void CreateJiraTaskAsync(string title)
@@ -967,9 +1126,10 @@ namespace TaskDock
                     UpdateTaskCanvasBounds();
                     Invalidate();
                 }
-                else if (_isSettingsView)
+                else if (_isSettingsView || _isNotificationsView)
                 {
                     _isSettingsView = false;
+                    _isNotificationsView = false;
                     SwitchViewVisibility();
                 }
                 else if (_expandedTaskId != null)
@@ -1000,17 +1160,49 @@ namespace TaskDock
             }
 
             // Header Accent dot + Title
-            using (SolidBrush acc = new SolidBrush(_theme.Accent))
+            Color headDot = _isNotificationsView ? _theme.Danger : _theme.Accent;
+            using (SolidBrush acc = new SolidBrush(headDot))
                 g.FillEllipse(acc, S(18), S(21), S(8), S(8));
 
+            string headTitle = _isSettingsView ? "Ayarlar" : (_isNotificationsView ? "Jira Bildirimleri" : "Haftalık Görevler");
             using (SolidBrush txtP = new SolidBrush(_theme.TextPrimary))
-                g.DrawString(_isSettingsView ? "Ayarlar" : "Haftalık Görevler", _fontTitle, txtP, S(32), S(14));
+                g.DrawString(headTitle, _fontTitle, txtP, S(32), S(14));
 
-            string subText = _isSettingsView ? "Başlangıç, tema ve Jira bağlantısı" : BuildWeekSubtitle();
+            int unreadNotifs = GetUnreadNotificationCount();
+            string subText;
+            if (_isSettingsView)
+            {
+                subText = "Başlangıç, tema ve Jira bağlantısı";
+            }
+            else if (_isNotificationsView)
+            {
+                subText = unreadNotifs > 0 ? unreadNotifs + " okunmamış bildirim" : "Tüm bildirimler okundu";
+            }
+            else
+            {
+                subText = BuildWeekSubtitle();
+            }
             using (SolidBrush txtM = new SolidBrush(_theme.TextMuted))
                 g.DrawString(subText, _fontSub, txtM, S(32), S(38));
 
             // Header buttons
+            if (_settings.HasJiraCredentials() || _notifications.Count > 0)
+            {
+                DrawHeaderButton(g, _bellBtnRect, _isNotificationsView, _hoveredHeaderBtn == 4, 4);
+                if (unreadNotifs > 0)
+                {
+                    string uStr = unreadNotifs > 9 ? "9+" : unreadNotifs.ToString();
+                    int bw = unreadNotifs > 9 ? S(18) : S(14);
+                    Rectangle bRect = new Rectangle(_bellBtnRect.Right - bw + S(2), _bellBtnRect.Top - S(2), bw, S(14));
+                    using (SolidBrush rb = new SolidBrush(_theme.Danger))
+                        UiHelpers.FillRoundedRect(g, rb, bRect, Sf(7f));
+                    using (SolidBrush wt = new SolidBrush(Color.White))
+                    {
+                        StringFormat bsf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                        g.DrawString(uStr, _fontSmallBold, wt, bRect, bsf);
+                    }
+                }
+            }
             if (_settings.HasJiraCredentials() && !_isSettingsView)
             {
                 DrawHeaderButton(g, _syncBtnRect, _isSyncingJira, _hoveredHeaderBtn == 3, 3);
@@ -1019,7 +1211,7 @@ namespace TaskDock
             DrawHeaderButton(g, _settingsBtnRect, _isSettingsView, _hoveredHeaderBtn == 1, 1);
             DrawHeaderButton(g, _closeBtnRect, false, _hoveredHeaderBtn == 2, 2);
 
-            if (_isSettingsView) return;
+            if (_isSettingsView || _isNotificationsView) return;
 
             // Progress bar
             RectangleF trackRect = new RectangleF(S(16), S(62), Width - S(32), Sf(4f));
@@ -1149,6 +1341,7 @@ namespace TaskDock
             if (kind == 0) UiHelpers.DrawPinIcon(g, iconRect, iconCol);
             else if (kind == 1) UiHelpers.DrawGearIcon(g, iconRect, iconCol);
             else if (kind == 3) UiHelpers.DrawSyncIcon(g, iconRect, _isSyncingJira ? _theme.JiraBlue : iconCol);
+            else if (kind == 4) UiHelpers.DrawBellIcon(g, iconRect, active ? _theme.AccentText : (GetUnreadNotificationCount() > 0 ? _theme.Warning : iconCol));
             else UiHelpers.DrawCloseIcon(g, iconRect, iconCol);
         }
 
@@ -1220,20 +1413,22 @@ namespace TaskDock
             else if (_settingsBtnRect.Contains(e.Location)) newHover = 1;
             else if (_closeBtnRect.Contains(e.Location)) newHover = 2;
             else if (_settings.HasJiraCredentials() && !_isSettingsView && _syncBtnRect.Contains(e.Location)) newHover = 3;
+            else if ((_settings.HasJiraCredentials() || _notifications.Count > 0) && _bellBtnRect.Contains(e.Location)) newHover = 4;
 
             if (newHover != _hoveredHeaderBtn)
             {
                 _hoveredHeaderBtn = newHover;
-                Invalidate(new Rectangle(_syncBtnRect.Left - 2, _syncBtnRect.Top - 2, _closeBtnRect.Right - _syncBtnRect.Left + 4, _closeBtnRect.Height + 4));
+                Invalidate(new Rectangle(_bellBtnRect.Left - 4, _bellBtnRect.Top - 4, _closeBtnRect.Right - _bellBtnRect.Left + 8, _closeBtnRect.Height + 8));
             }
 
+            bool onTasks = !_isSettingsView && !_isNotificationsView;
             bool hand = (newHover >= 0)
-                || (!_isSettingsView && _quickAddBtnRect.Contains(e.Location))
+                || (onTasks && _quickAddBtnRect.Contains(e.Location))
                 || _choiceLocalBtnRect.Contains(e.Location)
                 || _choiceJiraBtnRect.Contains(e.Location)
                 || _choiceCancelBtnRect.Contains(e.Location);
 
-            if (!hand && !_isSettingsView)
+            if (!hand && onTasks)
             {
                 for (int i = 0; i < _filterHits.Count; i++)
                 {
@@ -1258,6 +1453,14 @@ namespace TaskDock
             base.OnMouseDown(e);
             if (e.Button != MouseButtons.Left) return;
 
+            if ((_settings.HasJiraCredentials() || _notifications.Count > 0) && _bellBtnRect.Contains(e.Location))
+            {
+                _isNotificationsView = !_isNotificationsView;
+                if (_isNotificationsView) _isSettingsView = false;
+                _notifScrollOffset = 0;
+                SwitchViewVisibility();
+                return;
+            }
             if (_settings.HasJiraCredentials() && !_isSettingsView && _syncBtnRect.Contains(e.Location))
             {
                 SyncJiraAsync(false);
@@ -1273,6 +1476,7 @@ namespace TaskDock
             if (_settingsBtnRect.Contains(e.Location))
             {
                 _isSettingsView = !_isSettingsView;
+                if (_isSettingsView) _isNotificationsView = false;
                 SwitchViewVisibility();
                 return;
             }
@@ -1282,7 +1486,7 @@ namespace TaskDock
                 return;
             }
 
-            if (_isSettingsView) return;
+            if (_isSettingsView || _isNotificationsView) return;
 
             if (_choiceLocalBtnRect.Contains(e.Location) && !string.IsNullOrEmpty(_pendingNewTaskTitle))
             {
@@ -2422,8 +2626,8 @@ namespace TaskDock
 
         private void DrawGeneralSettingsTab(Graphics g, int x, int y, int w)
         {
-            int rowH = S(58);
-            Rectangle card1 = new Rectangle(x, y, w, rowH * 3);
+            int rowH = S(50);
+            Rectangle card1 = new Rectangle(x, y, w, rowH * 4);
             using (SolidBrush cb = new SolidBrush(_theme.CardBg))
                 UiHelpers.FillRoundedRect(g, cb, card1, Sf(13f));
             using (Pen bp = new Pen(_theme.CardBorder, 1f))
@@ -2447,7 +2651,7 @@ namespace TaskDock
                 });
 
             DrawSettingsToggleRow(g, x, y + rowH * 2, w, rowH, "Beklemede simgeyi soluklaştır",
-                "Çalışırken dikkat dağıtmaz, üzerine gelince netleşir", _settings.DimWhenIdle, false, delegate
+                "Çalışırken dikkat dağıtmaz, üzerine gelince netleşir", _settings.DimWhenIdle, true, delegate
                 {
                     _settings.DimWhenIdle = !_settings.DimWhenIdle;
                     _storage.SaveSettings(_settings);
@@ -2455,9 +2659,17 @@ namespace TaskDock
                     _settingsCanvas.Invalidate();
                 });
 
-            y += card1.Height + S(12);
+            DrawSettingsToggleRow(g, x, y + rowH * 3, w, rowH, "Jira bildirim uyarısı (popup)",
+                "Yorum veya kolon değişiminde sağ alttan uyar", _settings.JiraPopupAlerts, false, delegate
+                {
+                    _settings.JiraPopupAlerts = !_settings.JiraPopupAlerts;
+                    _storage.SaveSettings(_settings);
+                    _settingsCanvas.Invalidate();
+                });
 
-            int actRowH = S(52);
+            y += card1.Height + S(10);
+
+            int actRowH = S(48);
             Rectangle card2 = new Rectangle(x, y, w, actRowH * 3);
             using (SolidBrush cb = new SolidBrush(_theme.CardBg))
                 UiHelpers.FillRoundedRect(g, cb, card2, Sf(13f));
@@ -2703,6 +2915,296 @@ namespace TaskDock
                 if (_settingsHits[i].Rect.Contains(e.Location))
                 {
                     _settingsHits[i].OnClick();
+                    return;
+                }
+            }
+        }
+
+        // ==================== NOTIFICATIONS INBOX CANVAS ====================
+
+        private void OnNotificationsCanvasPaint(object sender, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+            g.Clear(_theme.PanelBg);
+            _notifHits.Clear();
+
+            int x = S(16);
+            int w = _notificationsCanvas.Width - S(32);
+            StringFormat centerSf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+
+            // Top action bar (pinned at top of notifications canvas)
+            int barY = S(4);
+            Rectangle backR = new Rectangle(x, barY, S(92), S(27));
+            using (SolidBrush sb = new SolidBrush(_theme.PillBg))
+                UiHelpers.FillRoundedRect(g, sb, backR, Sf(8f));
+            using (SolidBrush tb = new SolidBrush(_theme.TextPrimary))
+                g.DrawString("← Görevler", _fontBtn, tb, backR, centerSf);
+            _notifHits.Add(new HitArea
+            {
+                Rect = backR,
+                OnClick = delegate
+                {
+                    _isNotificationsView = false;
+                    SwitchViewVisibility();
+                }
+            });
+
+            if (_notifications.Count > 0)
+            {
+                Rectangle clearR = new Rectangle(x + w - S(64), barY, S(64), S(27));
+                Rectangle readAllR = new Rectangle(clearR.Left - S(6) - S(94), barY, S(94), S(27));
+
+                using (SolidBrush rb = new SolidBrush(_theme.AccentSoft))
+                    UiHelpers.FillRoundedRect(g, rb, readAllR, Sf(8f));
+                using (SolidBrush rt = new SolidBrush(_theme.AccentText))
+                    g.DrawString("Tümünü Oku", _fontMetaBold, rt, readAllR, centerSf);
+
+                using (SolidBrush cb = new SolidBrush(_theme.PillBg))
+                    UiHelpers.FillRoundedRect(g, cb, clearR, Sf(8f));
+                using (SolidBrush ct = new SolidBrush(_theme.TextSecondary))
+                    g.DrawString("Temizle", _fontMetaBold, ct, clearR, centerSf);
+
+                _notifHits.Add(new HitArea
+                {
+                    Rect = readAllR,
+                    OnClick = delegate
+                    {
+                        for (int i = 0; i < _notifications.Count; i++) _notifications[i].IsRead = true;
+                        _storage.SaveNotifications(_notifications);
+                        if (NotificationsChanged != null) NotificationsChanged();
+                        Invalidate();
+                        _notificationsCanvas.Invalidate();
+                    }
+                });
+                _notifHits.Add(new HitArea
+                {
+                    Rect = clearR,
+                    OnClick = delegate
+                    {
+                        _notifications.Clear();
+                        _notifScrollOffset = 0;
+                        _storage.SaveNotifications(_notifications);
+                        if (NotificationsChanged != null) NotificationsChanged();
+                        Invalidate();
+                        _notificationsCanvas.Invalidate();
+                    }
+                });
+            }
+
+            int listTop = S(40);
+            if (_notifications.Count == 0)
+            {
+                Rectangle emptyR = new Rectangle(x, listTop + S(12), w, S(116));
+                using (SolidBrush cb = new SolidBrush(_theme.CardBg))
+                    UiHelpers.FillRoundedRect(g, cb, emptyR, Sf(13f));
+                using (Pen bp = new Pen(_theme.CardBorder, 1f))
+                    UiHelpers.DrawRoundedRect(g, bp, emptyR, Sf(13f));
+
+                StringFormat sf = new StringFormat { Alignment = StringAlignment.Center };
+                using (SolidBrush tp = new SolidBrush(_theme.TextPrimary))
+                    g.DrawString("Henüz Jira bildirimi yok", _fontCardTitle, tp, new RectangleF(emptyR.X, emptyR.Y + S(24), emptyR.Width, S(24)), sf);
+                using (SolidBrush tm = new SolidBrush(_theme.TextMuted))
+                    g.DrawString("Birisi görevine yorum yazdığında, kolon\ndeğiştirdiğinde veya yeni görev atandığında\nburada anında görünecek.", _fontSub, tm,
+                        new RectangleF(emptyR.X + S(12), emptyR.Y + S(50), emptyR.Width - S(24), S(52)), sf);
+                _notifContentHeight = 0;
+                return;
+            }
+
+            // Clip scrollable list area below top action bar
+            Region oldClip = g.Clip;
+            g.SetClip(new Rectangle(0, listTop, _notificationsCanvas.Width, _notificationsCanvas.Height - listTop));
+
+            int y = listTop - _notifScrollOffset;
+            int totalH = 0;
+
+            for (int i = 0; i < _notifications.Count; i++)
+            {
+                JiraNotification n = _notifications[i];
+                SizeF msgSz = g.MeasureString(n.Message ?? "", _fontSub, w - S(24));
+                int cardH = Math.Max(S(78), S(54) + (int)Math.Ceiling(msgSz.Height));
+                Rectangle cardR = new Rectangle(x, y, w, cardH);
+
+                if (cardR.Bottom >= listTop - 10 && cardR.Top <= _notificationsCanvas.Height + 10)
+                {
+                    Color cardBg = n.IsRead ? _theme.CardBg : _theme.CardExpandedBg;
+                    Color cardBd = n.IsRead ? _theme.CardBorder : _theme.AccentBorder;
+
+                    using (SolidBrush cb = new SolidBrush(cardBg))
+                        UiHelpers.FillRoundedRect(g, cb, cardR, Sf(12f));
+                    using (Pen bp = new Pen(cardBd, 1f))
+                        UiHelpers.DrawRoundedRect(g, bp, cardR, Sf(12f));
+
+                    int rx = cardR.Left + S(12);
+                    int ry = cardR.Top + S(10);
+
+                    // Unread indicator dot
+                    if (!n.IsRead)
+                    {
+                        using (SolidBrush ub = new SolidBrush(_theme.Danger))
+                            g.FillEllipse(ub, rx, ry + S(4), S(7), S(7));
+                        rx += S(12);
+                    }
+
+                    // Type pill (Yorum / Kolon / Yeni Görev)
+                    string typeLabel = n.Type == "comment" ? "Yorum" : (n.Type == "assigned" ? "Yeni" : "Kolon");
+                    Color typeColor = n.Type == "comment" ? _theme.Accent : (n.Type == "assigned" ? _theme.Success : _theme.Warning);
+                    SizeF tSz = g.MeasureString(typeLabel, _fontMetaBold);
+                    Rectangle typeR = new Rectangle(rx, ry, (int)Math.Ceiling(tSz.Width) + S(10), S(16));
+                    using (SolidBrush tb = new SolidBrush(UiHelpers.Blend(cardBg, typeColor, 0.22f)))
+                        UiHelpers.FillRoundedRect(g, tb, typeR, Sf(4f));
+                    using (SolidBrush tt = new SolidBrush(typeColor))
+                        g.DrawString(typeLabel, _fontMetaBold, tt, typeR, centerSf);
+                    rx += typeR.Width + S(6);
+
+                    // Jira key pill
+                    if (!string.IsNullOrEmpty(n.JiraKey))
+                    {
+                        SizeF kSz = g.MeasureString(n.JiraKey, _fontMetaBold);
+                        Rectangle keyR = new Rectangle(rx, ry, (int)Math.Ceiling(kSz.Width) + S(10), S(16));
+                        using (SolidBrush jb = new SolidBrush(_theme.JiraSoft))
+                            UiHelpers.FillRoundedRect(g, jb, keyR, Sf(4f));
+                        using (SolidBrush jt = new SolidBrush(_theme.JiraBlue))
+                            g.DrawString(n.JiraKey, _fontMetaBold, jt, keyR, centerSf);
+                    }
+
+                    // Timestamp on right
+                    string ts = n.Timestamp ?? "";
+                    SizeF tsSz = g.MeasureString(ts, _fontMeta);
+                    using (SolidBrush tmb = new SolidBrush(_theme.TextMuted))
+                        g.DrawString(ts, _fontMeta, tmb, cardR.Right - S(10) - tsSz.Width, ry + S(1));
+
+                    // Title
+                    using (SolidBrush titleB = new SolidBrush(_theme.TextPrimary))
+                        g.DrawString(n.Title ?? "", _fontCardTitle, titleB, new RectangleF(cardR.Left + S(12), ry + S(21), w - S(24), S(19)));
+
+                    // Message preview
+                    using (SolidBrush msgB = new SolidBrush(_theme.TextSecondary))
+                        g.DrawString(n.Message ?? "", _fontSub, msgB, new RectangleF(cardR.Left + S(12), ry + S(41), w - S(24), cardH - S(50)));
+
+                    // Clickable card opens the related Jira task inside TaskDock (or in browser if archived)
+                    JiraNotification captured = n;
+                    Rectangle visibleHit = Rectangle.Intersect(cardR, new Rectangle(0, listTop, _notificationsCanvas.Width, _notificationsCanvas.Height - listTop));
+                    if (visibleHit.Height > 4)
+                    {
+                        _notifHits.Add(new HitArea
+                        {
+                            Rect = visibleHit,
+                            OnClick = delegate { OpenNotificationTarget(captured); }
+                        });
+                    }
+                }
+
+                y += cardH + S(8);
+                totalH += cardH + S(8);
+            }
+
+            _notifContentHeight = totalH + S(8);
+            g.Clip = oldClip;
+
+            // Scrollbar for notifications
+            int viewH = _notificationsCanvas.Height - listTop;
+            if (_notifContentHeight > viewH && viewH > S(20))
+            {
+                int trackH = viewH - S(8);
+                int thumbH = Math.Max(S(26), (int)Math.Round(trackH * ((double)viewH / _notifContentHeight)));
+                int maxScroll = Math.Max(1, _notifContentHeight - viewH);
+                int thumbY = listTop + S(4) + (int)Math.Round((trackH - thumbH) * ((double)_notifScrollOffset / maxScroll));
+                Rectangle thumbR = new Rectangle(_notificationsCanvas.Width - S(9), thumbY, S(5), thumbH);
+                using (SolidBrush sb = new SolidBrush(_theme.ScrollThumb))
+                    UiHelpers.FillRoundedRect(g, sb, thumbR, Sf(2.5f));
+            }
+        }
+
+        private void OpenNotificationTarget(JiraNotification n)
+        {
+            if (n == null) return;
+            if (!n.IsRead)
+            {
+                n.IsRead = true;
+                _storage.SaveNotifications(_notifications);
+                if (NotificationsChanged != null) NotificationsChanged();
+            }
+
+            // Locate matching task in list, expand its section and card
+            TaskItem match = null;
+            for (int i = 0; i < _tasks.Count; i++)
+            {
+                if (_tasks[i].IsJira && string.Equals(_tasks[i].JiraKey, n.JiraKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    match = _tasks[i];
+                    break;
+                }
+            }
+
+            if (match != null)
+            {
+                string col = NormalizeJiraColumn(match);
+                if (_collapsedSections.Contains(col))
+                {
+                    _collapsedSections.Remove(col);
+                    SaveCollapsedSectionsToSettings();
+                }
+                _activeFilter = "jira";
+                _expandedTaskId = match.Id;
+                _expandProgress[match.Id] = 1f;
+                LoadItemIntoEditor(match);
+                _isNotificationsView = false;
+                SwitchViewVisibility();
+                RebuildTaskLayouts();
+
+                // Scroll target card into view
+                for (int i = 0; i < _cardLayouts.Count; i++)
+                {
+                    if (_cardLayouts[i].Item.Id == match.Id)
+                    {
+                        _scrollOffset = Math.Max(0, _cardLayouts[i].CardRect.Top - S(36));
+                        int maxScroll = Math.Max(0, _contentHeight - _taskCanvas.Height);
+                        if (_scrollOffset > maxScroll) _scrollOffset = maxScroll;
+                        PositionInlineEditor();
+                        break;
+                    }
+                }
+                _taskCanvas.Invalidate();
+            }
+            else if (!string.IsNullOrEmpty(n.JiraUrl))
+            {
+                try { Process.Start(n.JiraUrl); } catch { }
+                Invalidate();
+                _notificationsCanvas.Invalidate();
+            }
+        }
+
+        private void OnNotificationsCanvasMouseWheel(object sender, MouseEventArgs e)
+        {
+            int viewH = _notificationsCanvas.Height - S(40);
+            if (_notifContentHeight <= viewH) return;
+            _notifScrollOffset -= (int)Math.Round(e.Delta * 0.35);
+            int maxScroll = Math.Max(0, _notifContentHeight - viewH);
+            if (_notifScrollOffset < 0) _notifScrollOffset = 0;
+            if (_notifScrollOffset > maxScroll) _notifScrollOffset = maxScroll;
+            _notificationsCanvas.Invalidate();
+        }
+
+        private void OnNotificationsCanvasMouseMove(object sender, MouseEventArgs e)
+        {
+            bool hand = false;
+            for (int i = 0; i < _notifHits.Count; i++)
+            {
+                if (_notifHits[i].Rect.Contains(e.Location)) { hand = true; break; }
+            }
+            _notificationsCanvas.Cursor = hand ? Cursors.Hand : Cursors.Default;
+        }
+
+        private void OnNotificationsCanvasMouseDown(object sender, MouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Left) return;
+            for (int i = 0; i < _notifHits.Count; i++)
+            {
+                if (_notifHits[i].Rect.Contains(e.Location))
+                {
+                    _notifHits[i].OnClick();
                     return;
                 }
             }
