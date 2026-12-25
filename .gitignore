@@ -4,16 +4,24 @@ tasks.json
 settings.json
 notifications.json
 
-# Build outputs
+# Windows build outputs
 *.exe
 *.dll
 *.pdb
 bin/
 obj/
 
+# Linux / Python / Debian build outputs
+__pycache__/
+*.pyc
+*.pyo
+*.deb
+build_deb/
+
 # OS & editor files
 .DS_Store
 Thumbs.db
 .vs/
 .vscode/
+.idea/
 *.user
