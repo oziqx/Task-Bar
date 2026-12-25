@@ -40,10 +40,20 @@ namespace TaskDock
         private bool _isSyncingJira = false;
         private readonly System.Windows.Forms.Timer _statusClearTimer;
 
-        // Cached Jira transitions for currently expanded Jira card
+        // Cached Jira transitions & comments for currently expanded Jira card
         private string _transitionsForKey = null;
         private List<JiraTransition> _activeTransitions = new List<JiraTransition>();
         private bool _loadingTransitions = false;
+        private string _commentsForKey = null;
+        private List<JiraCommentItem> _activeComments = new List<JiraCommentItem>();
+        private bool _loadingComments = false;
+        private bool _postingComment = false;
+        private bool _addingNewComment = false;
+        private string _editingCommentId = null;
+        private string _hoveredCommentId = null;
+        private int _commentScrollOffset = 0;
+        private int _commentContentHeight = 0;
+        private readonly List<HitArea> _commentHits = new List<HitArea>();
 
         // Window open/close animation
         private readonly System.Windows.Forms.Timer _windowAnimTimer;
@@ -97,9 +107,20 @@ namespace TaskDock
         private readonly List<SectionLayout> _sectionLayouts = new List<SectionLayout>();
         private readonly HashSet<string> _collapsedSections = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private string _hoveredSectionKey = null;
+
+        // Drag-and-drop between Jira columns
+        private TaskItem _dragCandidateItem = null;
+        private Point _dragStartPoint;
+        private Point _dragCursorPos;
+        private bool _isDraggingTask = false;
+        private string _dragSourceColumn = null;
+        private string _dragTargetColumn = null;
+
         private DoubleBufferedPanel _inlineEditor;
         private TextBox _editTitleBox;
         private TextBox _editNotesBox;
+        private DoubleBufferedPanel _commentsPanel;
+        private TextBox _commentEditorBox;
         private bool _suppressEditEvents;
         private readonly List<HitArea> _editorHits = new List<HitArea>();
 
@@ -234,6 +255,7 @@ namespace TaskDock
             NativeMethods.ApplyWin11PanelStyle(Handle, _settings.DarkTheme, _theme.PanelBorder);
             UiHelpers.SetPlaceholder(_quickAddInput, "Yeni görev ekle... (Enter)");
             UiHelpers.SetPlaceholder(_editNotesBox, "Not, detay veya açıklama yaz...");
+            UiHelpers.SetPlaceholder(_commentEditorBox, "Yorumunu yaz... (Ctrl+Enter kaydet)");
             UiHelpers.SetPlaceholder(_jiraUrlBox, "https://sirket.atlassian.net");
             UiHelpers.SetPlaceholder(_jiraEmailBox, "ad@sirket.com (Server PAT için boş)");
             UiHelpers.SetPlaceholder(_jiraTokenBox, "API Token veya PAT");
@@ -350,8 +372,41 @@ namespace TaskDock
             _editNotesBox.ScrollBars = ScrollBars.Vertical;
             _editNotesBox.TextChanged += OnEditNotesChanged;
 
+            _commentsPanel = new DoubleBufferedPanel();
+            _commentsPanel.Visible = false;
+            _commentsPanel.Paint += OnCommentsPanelPaint;
+            _commentsPanel.MouseDown += OnCommentsPanelMouseDown;
+            _commentsPanel.MouseMove += OnCommentsPanelMouseMove;
+            _commentsPanel.MouseLeave += delegate
+            {
+                if (_hoveredCommentId != null) { _hoveredCommentId = null; _commentsPanel.Invalidate(); }
+            };
+            _commentsPanel.MouseWheel += OnCommentsPanelMouseWheel;
+
+            _commentEditorBox = new TextBox();
+            _commentEditorBox.BorderStyle = BorderStyle.None;
+            _commentEditorBox.Font = new Font("Segoe UI", 8.4f);
+            _commentEditorBox.Multiline = true;
+            _commentEditorBox.ScrollBars = ScrollBars.Vertical;
+            _commentEditorBox.Visible = false;
+            _commentEditorBox.KeyDown += delegate(object s, KeyEventArgs e)
+            {
+                if (e.Control && e.KeyCode == Keys.Enter)
+                {
+                    e.SuppressKeyPress = true;
+                    SaveActiveCommentEdit();
+                }
+                else if (e.KeyCode == Keys.Escape)
+                {
+                    e.SuppressKeyPress = true;
+                    CancelCommentEditing();
+                }
+            };
+            _commentsPanel.Controls.Add(_commentEditorBox);
+
             _inlineEditor.Controls.Add(_editTitleBox);
             _inlineEditor.Controls.Add(_editNotesBox);
+            _inlineEditor.Controls.Add(_commentsPanel);
             _taskCanvas.Controls.Add(_inlineEditor);
             Controls.Add(_taskCanvas);
 
@@ -515,6 +570,10 @@ namespace TaskDock
 
             _editNotesBox.BackColor = _theme.InputBg;
             _editNotesBox.ForeColor = _theme.TextPrimary;
+
+            _commentsPanel.BackColor = _theme.CardExpandedBg;
+            _commentEditorBox.BackColor = _theme.InputBg;
+            _commentEditorBox.ForeColor = _theme.TextPrimary;
 
             TextBox[] jiraInputs = new TextBox[] { _jiraUrlBox, _jiraEmailBox, _jiraTokenBox, _jiraProjectBox, _jiraTypeBox };
             for (int i = 0; i < jiraInputs.Length; i++)
@@ -957,6 +1016,57 @@ namespace TaskDock
             });
         }
 
+        private void MoveJiraTaskToColumnAsync(TaskItem item, string targetColumn)
+        {
+            if (item == null || !item.IsJira || string.IsNullOrEmpty(targetColumn)) return;
+            if (!_settings.HasJiraCredentials())
+            {
+                ShowStatus("Jira bağlı değil.", true);
+                return;
+            }
+
+            ShowStatus(item.JiraKey + " → " + targetColumn + " taşınıyor...", false);
+            AppSettings snap = CloneSettingsForAsync();
+            string key = item.JiraKey;
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    JiraTransition applied = JiraService.TransitionToColumn(snap, key, targetColumn);
+                    RunOnUi(delegate
+                    {
+                        if (applied != null && !string.IsNullOrEmpty(applied.TargetStatusName))
+                        {
+                            item.JiraStatus = applied.TargetStatusName;
+                            item.IsCompleted = (applied.TargetCategoryKey ?? "").Equals("done", StringComparison.OrdinalIgnoreCase)
+                                || targetColumn.Equals("Done", StringComparison.OrdinalIgnoreCase);
+                        }
+                        else
+                        {
+                            item.JiraStatus = targetColumn;
+                            item.IsCompleted = targetColumn.Equals("Done", StringComparison.OrdinalIgnoreCase);
+                        }
+                        _transitionsForKey = null;
+                        SaveAndNotifyTasks();
+                        RebuildTaskLayouts();
+                        Invalidate();
+                        _taskCanvas.Invalidate();
+                        ShowStatus(key + " → " + item.JiraStatus + " ✓", false);
+                    });
+                }
+                catch (Exception ex)
+                {
+                    RunOnUi(delegate
+                    {
+                        ShowStatus(ShortenError(ex.Message), true);
+                        RebuildTaskLayouts();
+                        _taskCanvas.Invalidate();
+                    });
+                }
+            });
+        }
+
         private void LoadTransitionsForTaskAsync(TaskItem item)
         {
             if (item == null || !item.IsJira || !_settings.HasJiraCredentials()) return;
@@ -997,6 +1107,209 @@ namespace TaskDock
                     });
                 }
             });
+        }
+
+        private void LoadCommentsForTaskAsync(TaskItem item)
+        {
+            if (item == null || !item.IsJira || !_settings.HasJiraCredentials()) return;
+            if (_commentsForKey == item.JiraKey && !_loadingComments)
+            {
+                _commentsPanel.Invalidate();
+                return;
+            }
+
+            _commentsForKey = item.JiraKey;
+            _activeComments = new List<JiraCommentItem>();
+            _loadingComments = true;
+            _addingNewComment = false;
+            _editingCommentId = null;
+            _commentScrollOffset = 0;
+            _commentEditorBox.Visible = false;
+            _inlineEditor.Invalidate();
+            _commentsPanel.Invalidate();
+
+            AppSettings snap = CloneSettingsForAsync();
+            string key = item.JiraKey;
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    List<JiraCommentItem> list = JiraService.GetComments(snap, key);
+                    RunOnUi(delegate
+                    {
+                        if (_commentsForKey == key)
+                        {
+                            _activeComments = list;
+                            _loadingComments = false;
+                            _inlineEditor.Invalidate();
+                            _commentsPanel.Invalidate();
+                        }
+                    });
+                }
+                catch
+                {
+                    RunOnUi(delegate
+                    {
+                        if (_commentsForKey == key)
+                        {
+                            _loadingComments = false;
+                            _inlineEditor.Invalidate();
+                            _commentsPanel.Invalidate();
+                        }
+                    });
+                }
+            });
+        }
+
+        private void StartAddingNewComment()
+        {
+            _addingNewComment = true;
+            _editingCommentId = null;
+            _commentScrollOffset = 0;
+            _commentEditorBox.Text = "";
+            _commentEditorBox.Visible = true;
+            _commentsPanel.Invalidate();
+            _commentEditorBox.Focus();
+        }
+
+        private void StartEditingComment(JiraCommentItem comment)
+        {
+            if (comment == null || string.IsNullOrEmpty(comment.Id)) return;
+            _addingNewComment = false;
+            _editingCommentId = comment.Id;
+            _commentEditorBox.Text = comment.Body ?? "";
+            _commentEditorBox.Visible = true;
+            _commentsPanel.Invalidate();
+            _commentEditorBox.Focus();
+            try
+            {
+                _commentEditorBox.SelectionStart = _commentEditorBox.TextLength;
+            }
+            catch { }
+        }
+
+        private void CancelCommentEditing()
+        {
+            _addingNewComment = false;
+            _editingCommentId = null;
+            _commentEditorBox.Visible = false;
+            _commentEditorBox.Text = "";
+            _commentsPanel.Invalidate();
+        }
+
+        private void SaveActiveCommentEdit()
+        {
+            if (_postingComment) return;
+            TaskItem item = GetExpandedItem();
+            if (item == null || !item.IsJira || !_settings.HasJiraCredentials()) return;
+
+            string text = (_commentEditorBox.Text ?? "").Trim();
+            if (string.IsNullOrEmpty(text)) return;
+
+            AppSettings snap = CloneSettingsForAsync();
+            string key = item.JiraKey;
+
+            if (_addingNewComment)
+            {
+                _postingComment = true;
+                ShowStatus(key + " için yorum gönderiliyor...", false);
+                _commentsPanel.Invalidate();
+
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    try
+                    {
+                        JiraCommentItem added = JiraService.AddComment(snap, key, text);
+                        RunOnUi(delegate
+                        {
+                            _postingComment = false;
+                            _addingNewComment = false;
+                            _commentEditorBox.Visible = false;
+                            _commentEditorBox.Text = "";
+
+                            if (_commentsForKey == key)
+                            {
+                                _activeComments.Add(added);
+                            }
+
+                            if (!string.IsNullOrEmpty(added.Id)) item.JiraLastCommentId = added.Id;
+                            item.JiraCommentCount = Math.Max(item.JiraCommentCount + 1, _activeComments.Count);
+                            item.JiraLastCommentAuthor = added.Author;
+                            string prev = (added.Body ?? "").Replace("\r", " ").Replace("\n", " ").Trim();
+                            item.JiraLastCommentPreview = prev.Length > 100 ? prev.Substring(0, 97) + "..." : prev;
+                            SaveAndNotifyTasks();
+
+                            _inlineEditor.Invalidate();
+                            _commentsPanel.Invalidate();
+                            ShowStatus(key + " · Yorum eklendi ✓", false);
+                        });
+                    }
+                    catch (Exception ex)
+                    {
+                        RunOnUi(delegate
+                        {
+                            _postingComment = false;
+                            _commentsPanel.Invalidate();
+                            ShowStatus("Yorum hatası: " + ShortenError(ex.Message), true);
+                        });
+                    }
+                });
+            }
+            else if (!string.IsNullOrEmpty(_editingCommentId))
+            {
+                string commentId = _editingCommentId;
+                _postingComment = true;
+                ShowStatus(key + " yorumu güncelleniyor...", false);
+                _commentsPanel.Invalidate();
+
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    try
+                    {
+                        JiraCommentItem updated = JiraService.UpdateComment(snap, key, commentId, text);
+                        RunOnUi(delegate
+                        {
+                            _postingComment = false;
+                            _editingCommentId = null;
+                            _commentEditorBox.Visible = false;
+                            _commentEditorBox.Text = "";
+
+                            if (_commentsForKey == key)
+                            {
+                                for (int i = 0; i < _activeComments.Count; i++)
+                                {
+                                    if (_activeComments[i].Id == commentId)
+                                    {
+                                        _activeComments[i].Body = updated.Body;
+                                        break;
+                                    }
+                                }
+                            }
+
+                            if (item.JiraLastCommentId == commentId)
+                            {
+                                string prev = (updated.Body ?? "").Replace("\r", " ").Replace("\n", " ").Trim();
+                                item.JiraLastCommentPreview = prev.Length > 100 ? prev.Substring(0, 97) + "..." : prev;
+                                SaveAndNotifyTasks();
+                            }
+
+                            _inlineEditor.Invalidate();
+                            _commentsPanel.Invalidate();
+                            ShowStatus(key + " · Yorum güncellendi ✓", false);
+                        });
+                    }
+                    catch (Exception ex)
+                    {
+                        RunOnUi(delegate
+                        {
+                            _postingComment = false;
+                            _commentsPanel.Invalidate();
+                            ShowStatus("Yorum düzenleme hatası: " + ShortenError(ex.Message), true);
+                        });
+                    }
+                });
+            }
         }
 
         private void TestJiraConnectionAsync()
@@ -1120,7 +1433,11 @@ namespace TaskDock
             if (e.KeyCode == Keys.Escape)
             {
                 e.Handled = true;
-                if (!string.IsNullOrEmpty(_pendingNewTaskTitle))
+                if (_isDraggingTask || _dragCandidateItem != null)
+                {
+                    CancelTaskDrag();
+                }
+                else if (!string.IsNullOrEmpty(_pendingNewTaskTitle))
                 {
                     _pendingNewTaskTitle = null;
                     UpdateTaskCanvasBounds();
@@ -1647,7 +1964,7 @@ namespace TaskDock
             int cardW = _taskCanvas.Width - S(32);
             int y = S(2);
             int expandedLocalH = S(228);
-            int expandedJiraH = S(204);
+            int expandedJiraH = S(340);
 
             bool hasAnyJira = false;
             for (int i = 0; i < visible.Count; i++)
@@ -1738,7 +2055,7 @@ namespace TaskDock
             }
 
             string[] coreBeforeDone = new string[] { "Daily Task", "To Do", "In Progress", "In Review" };
-            bool alwaysShowFiveCols = (_activeFilter == "jira");
+            bool alwaysShowFiveCols = (_activeFilter == "jira") || _isDraggingTask;
 
             for (int i = 0; i < coreBeforeDone.Length; i++)
             {
@@ -1765,8 +2082,8 @@ namespace TaskDock
                 }
             }
 
-            // Done always at the very bottom (hidden on "Açık" tab)
-            if (_activeFilter != "pending" && (alwaysShowFiveCols || doneItems.Count > 0))
+            // Done always at the very bottom (shown on "Açık" tab too while dragging so user can drop into Done)
+            if ((_activeFilter != "pending" || _isDraggingTask) && (alwaysShowFiveCols || doneItems.Count > 0))
             {
                 result.Add(new KeyValuePair<string, List<TaskItem>>("Done", doneItems));
             }
@@ -1859,6 +2176,20 @@ namespace TaskDock
 
             _editNotesBox.Location = new Point(pad + S(6), S(68));
             _editNotesBox.Size = new Size(inputW, S(48));
+
+            TaskItem item = GetExpandedItem();
+            bool isJira = (item != null && item.IsJira);
+            _commentsPanel.Visible = isJira;
+
+            if (isJira)
+            {
+                _commentsPanel.SetBounds(S(2), S(188), Math.Max(S(60), w - S(4)), S(108));
+                _commentsPanel.Invalidate();
+            }
+            else
+            {
+                _commentEditorBox.Visible = false;
+            }
         }
 
         private void LoadItemIntoEditor(TaskItem item)
@@ -1866,11 +2197,16 @@ namespace TaskDock
             _suppressEditEvents = true;
             _editTitleBox.Text = item.Title ?? "";
             _editNotesBox.Text = item.Notes ?? "";
+            _addingNewComment = false;
+            _editingCommentId = null;
+            _commentEditorBox.Visible = false;
+            _commentEditorBox.Text = "";
             _suppressEditEvents = false;
 
             if (item.IsJira)
             {
                 LoadTransitionsForTaskAsync(item);
+                LoadCommentsForTaskAsync(item);
             }
         }
 
@@ -1972,8 +2308,20 @@ namespace TaskDock
                 Rectangle secR = new Rectangle(sl.Rect.X, sl.Rect.Y - _scrollOffset, sl.Rect.Width, sl.Rect.Height);
                 if (secR.Bottom < -10 || secR.Top > _taskCanvas.Height + 10) continue;
 
-                bool hoverSec = (sl.Key == _hoveredSectionKey);
-                if (hoverSec || sl.IsCollapsed)
+                bool isDropTarget = _isDraggingTask && !string.IsNullOrEmpty(_dragTargetColumn) &&
+                    sl.Key.Equals(_dragTargetColumn, StringComparison.OrdinalIgnoreCase) &&
+                    !sl.Key.Equals(_dragSourceColumn, StringComparison.OrdinalIgnoreCase) &&
+                    !sl.Key.Equals("Lokal Görevler", StringComparison.OrdinalIgnoreCase);
+
+                bool hoverSec = (!_isDraggingTask && sl.Key == _hoveredSectionKey);
+                if (isDropTarget)
+                {
+                    using (SolidBrush sb = new SolidBrush(UiHelpers.Blend(_theme.PanelBg, sl.DotColor, 0.24f)))
+                        UiHelpers.FillRoundedRect(g, sb, secR, Sf(8f));
+                    using (Pen bp = new Pen(sl.DotColor, Sf(1.5f)))
+                        UiHelpers.DrawRoundedRect(g, bp, secR, Sf(8f));
+                }
+                else if (hoverSec || sl.IsCollapsed || (_isDraggingTask && !sl.Key.Equals("Lokal Görevler", StringComparison.OrdinalIgnoreCase)))
                 {
                     Color secBg = hoverSec ? _theme.CardHoverBg : _theme.InputBg;
                     using (SolidBrush sb = new SolidBrush(secBg))
@@ -1988,7 +2336,7 @@ namespace TaskDock
                 // Title
                 int tx = secR.Left + S(21);
                 SizeF tSz = g.MeasureString(sl.Title, _fontPill);
-                using (SolidBrush tb = new SolidBrush(sl.Count == 0 ? _theme.TextMuted : _theme.TextPrimary))
+                using (SolidBrush tb = new SolidBrush((sl.Count == 0 && !isDropTarget) ? _theme.TextMuted : _theme.TextPrimary))
                     g.DrawString(sl.Title, _fontPill, tb, tx, secR.Top + S(6));
 
                 // Count pill
@@ -2004,21 +2352,37 @@ namespace TaskDock
                     g.DrawString(countStr, _fontMetaBold, ct, cntR, csf);
                 }
 
-                // Subtle line when expanded
-                if (!sl.IsCollapsed)
+                if (isDropTarget)
                 {
-                    int lineStart = cntR.Right + S(8);
-                    int lineEnd = secR.Right - S(26);
-                    if (lineEnd > lineStart + S(12))
+                    string hint = "Buraya bırak";
+                    SizeF hSz = g.MeasureString(hint, _fontMetaBold);
+                    Rectangle hintR = new Rectangle(secR.Right - (int)Math.Ceiling(hSz.Width) - S(16), secR.Top + S(5), (int)Math.Ceiling(hSz.Width) + S(10), S(18));
+                    using (SolidBrush hb = new SolidBrush(sl.DotColor))
+                        UiHelpers.FillRoundedRect(g, hb, hintR, Sf(6f));
+                    using (SolidBrush ht = new SolidBrush(Color.White))
                     {
-                        using (Pen lp = new Pen(_theme.Divider, 1f))
-                            g.DrawLine(lp, lineStart, secR.Top + secR.Height / 2, lineEnd, secR.Top + secR.Height / 2);
+                        StringFormat hsf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                        g.DrawString(hint, _fontMetaBold, ht, hintR, hsf);
                     }
                 }
+                else
+                {
+                    // Subtle line when expanded
+                    if (!sl.IsCollapsed)
+                    {
+                        int lineStart = cntR.Right + S(8);
+                        int lineEnd = secR.Right - S(26);
+                        if (lineEnd > lineStart + S(12))
+                        {
+                            using (Pen lp = new Pen(_theme.Divider, 1f))
+                                g.DrawLine(lp, lineStart, secR.Top + secR.Height / 2, lineEnd, secR.Top + secR.Height / 2);
+                        }
+                    }
 
-                // Open/Collapsed chevron on right
-                PointF chevPt = new PointF(secR.Right - S(14), secR.Top + secR.Height / 2f);
-                UiHelpers.DrawChevron(g, chevPt, Sf(7.5f), _theme.TextMuted, !sl.IsCollapsed);
+                    // Open/Collapsed chevron on right
+                    PointF chevPt = new PointF(secR.Right - S(14), secR.Top + secR.Height / 2f);
+                    UiHelpers.DrawChevron(g, chevPt, Sf(7.5f), _theme.TextMuted, !sl.IsCollapsed);
+                }
             }
 
             for (int i = 0; i < _cardLayouts.Count; i++)
@@ -2027,8 +2391,21 @@ namespace TaskDock
                 Rectangle cardR = new Rectangle(cl.CardRect.X, cl.CardRect.Y - _scrollOffset, cl.CardRect.Width, cl.CardRect.Height);
                 if (cardR.Bottom < -10 || cardR.Top > _taskCanvas.Height + 10) continue;
 
+                bool isDraggedSource = _isDraggingTask && _dragCandidateItem != null && cl.Item.Id == _dragCandidateItem.Id;
+                if (isDraggedSource)
+                {
+                    using (SolidBrush phBg = new SolidBrush(_theme.InputBg))
+                        UiHelpers.FillRoundedRect(g, phBg, cardR, Sf(12f));
+                    using (Pen dashPen = new Pen(_theme.AccentBorder, 1.2f))
+                    {
+                        dashPen.DashStyle = DashStyle.Dash;
+                        UiHelpers.DrawRoundedRect(g, dashPen, cardR, Sf(12f));
+                    }
+                    continue;
+                }
+
                 bool isExp = (cl.Item.Id == _expandedTaskId);
-                bool isHover = (!isExp && cl.Item.Id == _hoveredTaskId);
+                bool isHover = (!isExp && !_isDraggingTask && cl.Item.Id == _hoveredTaskId);
 
                 Color bg = isExp ? _theme.CardExpandedBg : (isHover ? _theme.CardHoverBg : _theme.CardBg);
                 Color border = isExp ? (cl.Item.IsJira ? _theme.JiraBlue : _theme.AccentBorder) : _theme.CardBorder;
@@ -2129,6 +2506,44 @@ namespace TaskDock
                 UiHelpers.DrawChevron(g, chevCenter, Sf(8f), _theme.TextMuted, isExp);
             }
 
+            // Floating ghost card following cursor while dragging between columns
+            if (_isDraggingTask && _dragCandidateItem != null)
+            {
+                int gw = _taskCanvas.Width - S(44);
+                int gh = S(44);
+                int gx = Math.Max(S(12), Math.Min(_taskCanvas.Width - gw - S(12), _dragCursorPos.X - gw / 2));
+                int gy = Math.Max(S(4), Math.Min(_taskCanvas.Height - gh - S(4), _dragCursorPos.Y - gh / 2));
+                Rectangle ghostR = new Rectangle(gx, gy, gw, gh);
+
+                // Soft shadow under ghost
+                Rectangle shR = new Rectangle(gx + S(2), gy + S(4), gw, gh);
+                using (SolidBrush sh = new SolidBrush(Color.FromArgb(65, 0, 0, 0)))
+                    UiHelpers.FillRoundedRect(g, sh, shR, Sf(11f));
+
+                using (SolidBrush gb = new SolidBrush(_theme.CardExpandedBg))
+                    UiHelpers.FillRoundedRect(g, gb, ghostR, Sf(11f));
+                using (Pen gp = new Pen(_theme.JiraBlue, Sf(1.6f)))
+                    UiHelpers.DrawRoundedRect(g, gp, ghostR, Sf(11f));
+
+                int rx = ghostR.Left + S(10);
+                int ry = ghostR.Top + (gh - S(18)) / 2;
+                SizeF kSz = g.MeasureString(_dragCandidateItem.JiraKey, _fontMetaBold);
+                Rectangle keyR = new Rectangle(rx, ry, (int)Math.Ceiling(kSz.Width) + S(10), S(18));
+                using (SolidBrush jBg = new SolidBrush(_theme.JiraSoft))
+                    UiHelpers.FillRoundedRect(g, jBg, keyR, Sf(5f));
+                using (SolidBrush jTxt = new SolidBrush(_theme.JiraBlue))
+                {
+                    StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                    g.DrawString(_dragCandidateItem.JiraKey, _fontMetaBold, jTxt, keyR, sf);
+                }
+
+                string gTitle = _dragCandidateItem.Title ?? "";
+                RectangleF tRect = new RectangleF(keyR.Right + S(8), ghostR.Top + S(13), ghostR.Right - keyR.Right - S(18), S(20));
+                StringFormat trimSf = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
+                using (SolidBrush tb = new SolidBrush(_theme.TextPrimary))
+                    g.DrawString(gTitle, _fontCardTitle, tb, tRect, trimSf);
+            }
+
             // Custom thin scrollbar
             _scrollThumbRect = Rectangle.Empty;
             if (_contentHeight > _taskCanvas.Height)
@@ -2143,8 +2558,43 @@ namespace TaskDock
             }
         }
 
+        private bool IsCursorOverControl(Control ctrl)
+        {
+            if (ctrl == null || !ctrl.Visible || !ctrl.IsHandleCreated) return false;
+            Point pt = ctrl.PointToClient(Cursor.Position);
+            return ctrl.ClientRectangle.Contains(pt);
+        }
+
+        private void ScrollCommentsByDelta(int delta)
+        {
+            int viewH = _commentsPanel.Height;
+            if (_commentContentHeight <= viewH) return;
+            _commentScrollOffset -= (int)Math.Round(delta * 0.32);
+            int maxScroll = Math.Max(0, _commentContentHeight - viewH);
+            if (_commentScrollOffset < 0) _commentScrollOffset = 0;
+            if (_commentScrollOffset > maxScroll) _commentScrollOffset = maxScroll;
+            _commentsPanel.Invalidate();
+        }
+
         private void OnTaskCanvasMouseWheel(object sender, MouseEventArgs e)
         {
+            HandledMouseEventArgs he = e as HandledMouseEventArgs;
+
+            // If pointer is over the comments box, scroll ONLY comments and never the outer task list
+            if (_inlineEditor.Visible && IsCursorOverControl(_commentsPanel))
+            {
+                ScrollCommentsByDelta(e.Delta);
+                if (he != null) he.Handled = true;
+                return;
+            }
+
+            // If pointer is over multiline notes editor, let it scroll itself without moving the task list
+            if (_inlineEditor.Visible && IsCursorOverControl(_editNotesBox))
+            {
+                if (he != null) he.Handled = true;
+                return;
+            }
+
             if (_contentHeight <= _taskCanvas.Height) return;
             _scrollOffset -= (int)Math.Round(e.Delta * 0.35);
             int maxScroll = Math.Max(0, _contentHeight - _taskCanvas.Height);
@@ -2152,6 +2602,43 @@ namespace TaskDock
             if (_scrollOffset > maxScroll) _scrollOffset = maxScroll;
             PositionInlineEditor();
             _taskCanvas.Invalidate();
+            if (he != null) he.Handled = true;
+        }
+
+        private string FindDropColumnAt(int yDoc)
+        {
+            string matched = null;
+            for (int i = 0; i < _sectionLayouts.Count; i++)
+            {
+                SectionLayout sl = _sectionLayouts[i];
+                int top = sl.Rect.Top;
+                int bottom = (i + 1 < _sectionLayouts.Count) ? _sectionLayouts[i + 1].Rect.Top : int.MaxValue;
+                if (yDoc >= top - S(6) && yDoc < bottom)
+                {
+                    if (!sl.Key.Equals("Lokal Görevler", StringComparison.OrdinalIgnoreCase))
+                    {
+                        matched = sl.Key;
+                    }
+                    break;
+                }
+            }
+            return matched;
+        }
+
+        private void CancelTaskDrag()
+        {
+            bool wasDragging = _isDraggingTask;
+            _dragCandidateItem = null;
+            _isDraggingTask = false;
+            _dragSourceColumn = null;
+            _dragTargetColumn = null;
+            _taskCanvas.Capture = false;
+            _taskCanvas.Cursor = Cursors.Default;
+            if (wasDragging)
+            {
+                RebuildTaskLayouts();
+                _taskCanvas.Invalidate();
+            }
         }
 
         private void OnTaskCanvasMouseMove(object sender, MouseEventArgs e)
@@ -2169,6 +2656,40 @@ namespace TaskDock
                 PositionInlineEditor();
                 _taskCanvas.Invalidate();
                 return;
+            }
+
+            if (_dragCandidateItem != null)
+            {
+                _dragCursorPos = e.Location;
+                int dx = e.X - _dragStartPoint.X;
+                int dy = e.Y - _dragStartPoint.Y;
+                if (!_isDraggingTask && (dx * dx + dy * dy) > S(7) * S(7))
+                {
+                    _isDraggingTask = true;
+                    _taskCanvas.Capture = true;
+                    if (_expandedTaskId != null)
+                    {
+                        _expandedTaskId = null;
+                        _inlineEditor.Visible = false;
+                    }
+                    RebuildTaskLayouts();
+                }
+
+                if (_isDraggingTask)
+                {
+                    // Gentle edge auto-scroll while dragging near top/bottom
+                    int maxScroll = Math.Max(0, _contentHeight - _taskCanvas.Height);
+                    if (maxScroll > 0)
+                    {
+                        if (e.Y < S(24)) _scrollOffset = Math.Max(0, _scrollOffset - S(10));
+                        else if (e.Y > _taskCanvas.Height - S(24)) _scrollOffset = Math.Min(maxScroll, _scrollOffset + S(10));
+                    }
+
+                    _dragTargetColumn = FindDropColumnAt(e.Y + _scrollOffset);
+                    _taskCanvas.Cursor = Cursors.SizeAll;
+                    _taskCanvas.Invalidate();
+                    return;
+                }
             }
 
             string foundHover = null;
@@ -2263,6 +2784,18 @@ namespace TaskDock
 
                 if (cl.HeaderRect.Contains(e.X, yDoc))
                 {
+                    // Jira cards in grouped view support drag-between-columns (click still expands on MouseUp)
+                    if (cl.Item.IsJira && _sectionLayouts.Count > 0 && _settings.HasJiraCredentials())
+                    {
+                        _dragCandidateItem = cl.Item;
+                        _dragStartPoint = e.Location;
+                        _dragCursorPos = e.Location;
+                        _dragSourceColumn = NormalizeJiraColumn(cl.Item);
+                        _dragTargetColumn = _dragSourceColumn;
+                        _isDraggingTask = false;
+                        return;
+                    }
+
                     if (_expandedTaskId == cl.Item.Id)
                     {
                         _expandedTaskId = null;
@@ -2285,6 +2818,47 @@ namespace TaskDock
             {
                 _draggingScrollbar = false;
                 _taskCanvas.Capture = false;
+                return;
+            }
+
+            if (_dragCandidateItem != null)
+            {
+                TaskItem item = _dragCandidateItem;
+                bool wasDragging = _isDraggingTask;
+                string sourceCol = _dragSourceColumn;
+                string targetCol = _dragTargetColumn;
+
+                _dragCandidateItem = null;
+                _isDraggingTask = false;
+                _dragSourceColumn = null;
+                _dragTargetColumn = null;
+                _taskCanvas.Capture = false;
+                _taskCanvas.Cursor = Cursors.Default;
+
+                if (!wasDragging)
+                {
+                    // Normal click -> expand / collapse card
+                    if (_expandedTaskId == item.Id)
+                    {
+                        _expandedTaskId = null;
+                        _inlineEditor.Visible = false;
+                    }
+                    else
+                    {
+                        _expandedTaskId = item.Id;
+                        LoadItemIntoEditor(item);
+                    }
+                    StartAccordionAnimation();
+                }
+                else
+                {
+                    RebuildTaskLayouts();
+                    _taskCanvas.Invalidate();
+                    if (!string.IsNullOrEmpty(targetCol) && !targetCol.Equals(sourceCol, StringComparison.OrdinalIgnoreCase))
+                    {
+                        MoveJiraTaskToColumnAsync(item, targetCol);
+                    }
+                }
             }
         }
 
@@ -2371,8 +2945,28 @@ namespace TaskDock
                     }
                 }
 
+                // Jira comments header + compact "+" button
+                string commLbl = _loadingComments ? "YORUMLAR (yükleniyor...)" : "YORUMLAR (" + _activeComments.Count + ")";
+                using (SolidBrush lblB = new SolidBrush(_theme.TextMuted))
+                    g.DrawString(commLbl, _fontSmallBold, lblB, S(2), S(169));
+
+                Rectangle addCommR = new Rectangle(w - S(24), S(165), S(22), S(19));
+                using (SolidBrush ab = new SolidBrush(_addingNewComment ? _theme.PillBg : _theme.Accent))
+                    UiHelpers.FillRoundedRect(g, ab, addCommR, Sf(6f));
+                UiHelpers.DrawPlusIcon(g, new RectangleF(addCommR.X + S(1), addCommR.Y, addCommR.Width - S(2), addCommR.Height), Color.White);
+
+                _editorHits.Add(new HitArea
+                {
+                    Rect = addCommR,
+                    OnClick = delegate
+                    {
+                        if (_addingNewComment) CancelCommentEditing();
+                        else StartAddingNewComment();
+                    }
+                });
+
                 // Footer row for Jira task: Jira'da Aç + Jira'ya Kaydet
-                int fy = S(172);
+                int fy = S(302);
                 Rectangle openR = new Rectangle(S(2), fy, S(86), S(23));
                 using (SolidBrush ob = new SolidBrush(_theme.JiraSoft))
                     UiHelpers.FillRoundedRect(g, ob, openR, Sf(6f));
@@ -2543,6 +3137,234 @@ namespace TaskDock
                 if (_editorHits[i].Rect.Contains(e.Location))
                 {
                     _editorHits[i].OnClick();
+                    return;
+                }
+            }
+        }
+
+        // ==================== SEPARATE EDITABLE COMMENT CARDS ====================
+
+        private void OnCommentsPanelPaint(object sender, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+            g.Clear(_theme.CardExpandedBg);
+            _commentHits.Clear();
+
+            int panelW = _commentsPanel.Width;
+            int panelH = _commentsPanel.Height;
+            int cardW = panelW - S(8);
+            StringFormat centerSf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+
+            bool editorPlaced = false;
+            int y = -_commentScrollOffset;
+            int totalH = 0;
+
+            // 1. Inline "Yeni Yorum" box at top when "+" is clicked
+            if (_addingNewComment)
+            {
+                int boxH = S(88);
+                Rectangle boxR = new Rectangle(0, y, cardW, boxH);
+                using (SolidBrush bg = new SolidBrush(_theme.InputBg))
+                    UiHelpers.FillRoundedRect(g, bg, boxR, Sf(8f));
+                using (Pen bd = new Pen(_theme.Accent, 1.2f))
+                    UiHelpers.DrawRoundedRect(g, bd, boxR, Sf(8f));
+
+                using (SolidBrush lb = new SolidBrush(_theme.AccentText))
+                    g.DrawString("Yeni Yorum", _fontSmallBold, lb, boxR.Left + S(8), boxR.Top + S(5));
+
+                if (boxR.Bottom > 0 && boxR.Top < panelH)
+                {
+                    _commentEditorBox.SetBounds(boxR.Left + S(8), boxR.Top + S(20), Math.Max(S(40), cardW - S(16)), S(38));
+                    if (!_commentEditorBox.Visible) _commentEditorBox.Visible = true;
+                    editorPlaced = true;
+                }
+
+                Rectangle sendR = new Rectangle(boxR.Right - S(62), boxR.Bottom - S(24), S(56), S(19));
+                Rectangle cancelR = new Rectangle(sendR.Left - S(48), boxR.Bottom - S(24), S(44), S(19));
+
+                using (SolidBrush cb = new SolidBrush(_theme.PillBg))
+                    UiHelpers.FillRoundedRect(g, cb, cancelR, Sf(5f));
+                using (SolidBrush ct = new SolidBrush(_theme.TextSecondary))
+                    g.DrawString("İptal", _fontMeta, ct, cancelR, centerSf);
+
+                using (SolidBrush sb = new SolidBrush(_postingComment ? _theme.PillBg : _theme.Accent))
+                    UiHelpers.FillRoundedRect(g, sb, sendR, Sf(5f));
+                using (SolidBrush st = new SolidBrush(Color.White))
+                    g.DrawString(_postingComment ? "..." : "Gönder", _fontMetaBold, st, sendR, centerSf);
+
+                _commentHits.Add(new HitArea { Rect = cancelR, OnClick = CancelCommentEditing });
+                _commentHits.Add(new HitArea { Rect = sendR, OnClick = SaveActiveCommentEdit });
+
+                y += boxH + S(6);
+                totalH += boxH + S(6);
+            }
+
+            // 2. Empty / loading state
+            if (!_addingNewComment && _activeComments.Count == 0)
+            {
+                Rectangle emptyR = new Rectangle(0, 0, cardW, S(46));
+                using (SolidBrush bg = new SolidBrush(_theme.InputBg))
+                    UiHelpers.FillRoundedRect(g, bg, emptyR, Sf(8f));
+                using (Pen bd = new Pen(_theme.CardBorder, 1f))
+                    UiHelpers.DrawRoundedRect(g, bd, emptyR, Sf(8f));
+                using (SolidBrush tm = new SolidBrush(_theme.TextMuted))
+                    g.DrawString(_loadingComments ? "Yorumlar yükleniyor..." : "Henüz yorum yok. Eklemek için + butonuna tıkla.",
+                        _fontMeta, tm, emptyR, centerSf);
+                _commentContentHeight = 0;
+                if (!editorPlaced && _commentEditorBox.Visible) _commentEditorBox.Visible = false;
+                return;
+            }
+
+            // 3. Render each comment in its own separate editable card (newest first)
+            for (int i = _activeComments.Count - 1; i >= 0; i--)
+            {
+                JiraCommentItem c = _activeComments[i];
+                bool isEditing = (!string.IsNullOrEmpty(_editingCommentId) && _editingCommentId == c.Id);
+                bool isHovered = (!isEditing && _hoveredCommentId == c.Id);
+
+                int cardH;
+                if (isEditing)
+                {
+                    cardH = S(92);
+                }
+                else
+                {
+                    string bodyStr = string.IsNullOrEmpty(c.Body) ? "(Boş yorum)" : c.Body;
+                    SizeF bodySz = g.MeasureString(bodyStr, _fontMeta, Math.Max(S(60), cardW - S(16)));
+                    int textH = Math.Min(S(74), Math.Max(S(16), (int)Math.Ceiling(bodySz.Height)));
+                    cardH = S(26) + textH + S(6);
+                }
+
+                Rectangle cRect = new Rectangle(0, y, cardW, cardH);
+
+                if (cRect.Bottom >= -4 && cRect.Top <= panelH + 4)
+                {
+                    using (SolidBrush bg = new SolidBrush(_theme.InputBg))
+                        UiHelpers.FillRoundedRect(g, bg, cRect, Sf(8f));
+                    Color bdCol = isEditing ? _theme.JiraBlue : (isHovered ? _theme.AccentBorder : _theme.CardBorder);
+                    using (Pen bd = new Pen(bdCol, isEditing ? 1.2f : 1f))
+                        UiHelpers.DrawRoundedRect(g, bd, cRect, Sf(8f));
+
+                    // Author + timestamp header
+                    string authorStr = string.IsNullOrEmpty(c.Author) ? "Kullanıcı" : c.Author;
+                    SizeF aSz = g.MeasureString(authorStr, _fontMetaBold);
+                    using (SolidBrush ab = new SolidBrush(_theme.TextPrimary))
+                        g.DrawString(authorStr, _fontMetaBold, ab, cRect.Left + S(8), cRect.Top + S(5));
+
+                    if (!string.IsNullOrEmpty(c.Created))
+                    {
+                        using (SolidBrush tb = new SolidBrush(_theme.TextMuted))
+                            g.DrawString(c.Created, _fontSmallBold, tb, cRect.Left + S(12) + aSz.Width, cRect.Top + S(6));
+                    }
+
+                    if (isEditing)
+                    {
+                        if (cRect.Bottom > 0 && cRect.Top < panelH)
+                        {
+                            _commentEditorBox.SetBounds(cRect.Left + S(8), cRect.Top + S(22), Math.Max(S(40), cardW - S(16)), S(40));
+                            if (!_commentEditorBox.Visible) _commentEditorBox.Visible = true;
+                            editorPlaced = true;
+                        }
+
+                        Rectangle saveR = new Rectangle(cRect.Right - S(60), cRect.Bottom - S(24), S(54), S(19));
+                        Rectangle cancelR = new Rectangle(saveR.Left - S(46), cRect.Bottom - S(24), S(42), S(19));
+
+                        using (SolidBrush cb = new SolidBrush(_theme.PillBg))
+                            UiHelpers.FillRoundedRect(g, cb, cancelR, Sf(5f));
+                        using (SolidBrush ct = new SolidBrush(_theme.TextSecondary))
+                            g.DrawString("İptal", _fontMeta, ct, cancelR, centerSf);
+
+                        using (SolidBrush sb = new SolidBrush(_postingComment ? _theme.PillBg : _theme.JiraBlue))
+                            UiHelpers.FillRoundedRect(g, sb, saveR, Sf(5f));
+                        using (SolidBrush st = new SolidBrush(Color.White))
+                            g.DrawString(_postingComment ? "..." : "Kaydet", _fontMetaBold, st, saveR, centerSf);
+
+                        _commentHits.Add(new HitArea { Rect = cancelR, OnClick = CancelCommentEditing });
+                        _commentHits.Add(new HitArea { Rect = saveR, OnClick = SaveActiveCommentEdit });
+                    }
+                    else
+                    {
+                        if (isHovered)
+                        {
+                            using (SolidBrush eb = new SolidBrush(_theme.AccentText))
+                                g.DrawString("Düzenle", _fontSmallBold, eb, cRect.Right - S(46), cRect.Top + S(6));
+                        }
+
+                        string bodyStr = string.IsNullOrEmpty(c.Body) ? "(Boş yorum)" : c.Body;
+                        using (SolidBrush bb = new SolidBrush(_theme.TextSecondary))
+                            g.DrawString(bodyStr, _fontMeta, bb, new RectangleF(cRect.Left + S(8), cRect.Top + S(22), cardW - S(16), cardH - S(26)));
+
+                        JiraCommentItem capturedC = c;
+                        _commentHits.Add(new HitArea
+                        {
+                            Key = c.Id,
+                            Rect = cRect,
+                            OnClick = delegate { StartEditingComment(capturedC); }
+                        });
+                    }
+                }
+
+                y += cardH + S(6);
+                totalH += cardH + S(6);
+            }
+
+            _commentContentHeight = totalH;
+            if (!editorPlaced && _commentEditorBox.Visible)
+            {
+                _commentEditorBox.Visible = false;
+            }
+
+            // Sleek thin scrollbar for comments list
+            if (_commentContentHeight > panelH && panelH > S(16))
+            {
+                int trackH = panelH - S(4);
+                int thumbH = Math.Max(S(18), (int)Math.Round(trackH * ((double)panelH / _commentContentHeight)));
+                int maxScroll = Math.Max(1, _commentContentHeight - panelH);
+                int thumbY = S(2) + (int)Math.Round((trackH - thumbH) * ((double)_commentScrollOffset / maxScroll));
+                Rectangle thumbR = new Rectangle(panelW - S(5), thumbY, S(4), thumbH);
+                using (SolidBrush sb = new SolidBrush(_theme.ScrollThumb))
+                    UiHelpers.FillRoundedRect(g, sb, thumbR, Sf(2f));
+            }
+        }
+
+        private void OnCommentsPanelMouseWheel(object sender, MouseEventArgs e)
+        {
+            ScrollCommentsByDelta(e.Delta);
+            HandledMouseEventArgs he = e as HandledMouseEventArgs;
+            if (he != null) he.Handled = true;
+        }
+
+        private void OnCommentsPanelMouseMove(object sender, MouseEventArgs e)
+        {
+            string hoverId = null;
+            bool hand = false;
+            for (int i = 0; i < _commentHits.Count; i++)
+            {
+                if (_commentHits[i].Rect.Contains(e.Location))
+                {
+                    hand = true;
+                    hoverId = _commentHits[i].Key;
+                    break;
+                }
+            }
+            _commentsPanel.Cursor = hand ? Cursors.Hand : Cursors.Default;
+            if (hoverId != _hoveredCommentId)
+            {
+                _hoveredCommentId = hoverId;
+                _commentsPanel.Invalidate();
+            }
+        }
+
+        private void OnCommentsPanelMouseDown(object sender, MouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Left) return;
+            for (int i = 0; i < _commentHits.Count; i++)
+            {
+                if (_commentHits[i].Rect.Contains(e.Location))
+                {
+                    _commentHits[i].OnClick();
                     return;
                 }
             }

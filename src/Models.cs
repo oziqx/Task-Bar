@@ -79,6 +79,14 @@ namespace TaskDock
         public string TargetCategoryKey { get; set; } // "new", "indeterminate", "done"
     }
 
+    public class JiraCommentItem
+    {
+        public string Id { get; set; }
+        public string Author { get; set; }
+        public string Body { get; set; }
+        public string Created { get; set; }
+    }
+
     public class AppSettings
     {
         public bool DarkTheme { get; set; }

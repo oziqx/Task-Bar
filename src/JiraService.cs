@@ -607,6 +607,195 @@ namespace TaskDock
             return chosen;
         }
 
+        public static string NormalizeColumnKey(string statusName, bool isDoneCategory)
+        {
+            string raw = (statusName ?? "").Trim();
+            string low = raw.Replace('İ', 'I').Replace('ı', 'i').ToLowerInvariant();
+
+            if (isDoneCategory || low.Contains("done") || low.Contains("tamam") || low.Contains("closed") || low.Contains("resolved") || low.Contains("bitti"))
+                return "Done";
+            if (low.Contains("daily") || low.Contains("günlük") || low.Contains("gunluk"))
+                return "Daily Task";
+            if (low.Contains("progress") || low.Contains("devam"))
+                return "In Progress";
+            if (low.Contains("review") || low.Contains("inceleme") || low.Contains("qa") || low.Contains("test"))
+                return "In Review";
+            if (string.IsNullOrEmpty(low) || low.Contains("to do") || low.Contains("todo") || low.Contains("yapılacak") || low.Contains("yapilacak") || low.Contains("open") || low.Contains("backlog"))
+                return "To Do";
+
+            return raw;
+        }
+
+        public static JiraTransition TransitionToColumn(AppSettings s, string jiraKey, string targetColumn)
+        {
+            List<JiraTransition> transitions = GetTransitions(s, jiraKey);
+            if (transitions.Count == 0)
+            {
+                throw new Exception("Bu görev için Jira'da kullanılabilir geçiş bulunamadı.");
+            }
+
+            string targetNorm = (targetColumn ?? "").Trim();
+            string targetLow = targetNorm.Replace('İ', 'I').Replace('ı', 'i').ToLowerInvariant();
+            JiraTransition chosen = null;
+
+            // Pass 1: exact target status or transition name match
+            for (int i = 0; i < transitions.Count; i++)
+            {
+                JiraTransition t = transitions[i];
+                string stLow = (t.TargetStatusName ?? "").Replace('İ', 'I').Replace('ı', 'i').ToLowerInvariant().Trim();
+                string nmLow = (t.Name ?? "").Replace('İ', 'I').Replace('ı', 'i').ToLowerInvariant().Trim();
+                if (stLow == targetLow || nmLow == targetLow)
+                {
+                    chosen = t;
+                    break;
+                }
+            }
+
+            // Pass 2: canonical 5-column mapping match
+            if (chosen == null)
+            {
+                for (int i = 0; i < transitions.Count; i++)
+                {
+                    JiraTransition t = transitions[i];
+                    bool isDoneCat = (t.TargetCategoryKey ?? "").Equals("done", StringComparison.OrdinalIgnoreCase);
+                    string mappedStatus = NormalizeColumnKey(t.TargetStatusName, isDoneCat);
+                    string mappedName = NormalizeColumnKey(t.Name, isDoneCat);
+                    if (mappedStatus.Equals(targetNorm, StringComparison.OrdinalIgnoreCase) ||
+                        mappedName.Equals(targetNorm, StringComparison.OrdinalIgnoreCase))
+                    {
+                        chosen = t;
+                        break;
+                    }
+                }
+            }
+
+            // Pass 3: substring match fallback
+            if (chosen == null)
+            {
+                for (int i = 0; i < transitions.Count; i++)
+                {
+                    JiraTransition t = transitions[i];
+                    string stLow = (t.TargetStatusName ?? "").Replace('İ', 'I').Replace('ı', 'i').ToLowerInvariant();
+                    if (!string.IsNullOrEmpty(targetLow) && stLow.Contains(targetLow))
+                    {
+                        chosen = t;
+                        break;
+                    }
+                }
+            }
+
+            if (chosen == null)
+            {
+                List<string> avail = new List<string>();
+                for (int i = 0; i < transitions.Count; i++)
+                {
+                    string lbl = string.IsNullOrEmpty(transitions[i].TargetStatusName) ? transitions[i].Name : transitions[i].TargetStatusName;
+                    if (!string.IsNullOrEmpty(lbl) && !avail.Contains(lbl)) avail.Add(lbl);
+                }
+                throw new Exception("Jira '" + targetColumn + "' geçişine izin vermiyor (mevcut: " + string.Join(", ", avail.ToArray()) + ").");
+            }
+
+            TransitionIssue(s, jiraKey, chosen.Id);
+            return chosen;
+        }
+
+        public static List<JiraCommentItem> GetComments(AppSettings s, string jiraKey)
+        {
+            List<JiraCommentItem> list = new List<JiraCommentItem>();
+            string resp = SendRequest(s, "GET", ApiPrefix(s) + "/issue/" + Uri.EscapeDataString(jiraKey) + "/comment", null);
+            Dictionary<string, object> root = MiniJson.Deserialize(resp) as Dictionary<string, object>;
+            if (root == null || !root.ContainsKey("comments")) return list;
+
+            List<object> arr = root["comments"] as List<object>;
+            if (arr == null) return list;
+
+            for (int i = 0; i < arr.Count; i++)
+            {
+                Dictionary<string, object> cd = arr[i] as Dictionary<string, object>;
+                if (cd == null) continue;
+                JiraCommentItem c = ParseCommentDict(cd);
+                if (c != null) list.Add(c);
+            }
+            return list;
+        }
+
+        public static JiraCommentItem AddComment(AppSettings s, string jiraKey, string commentText)
+        {
+            string trimmed = (commentText ?? "").Trim();
+            if (string.IsNullOrEmpty(trimmed))
+            {
+                throw new Exception("Yorum boş olamaz.");
+            }
+
+            string bodyJson = IsCloud(s) ? TextToAdfJson(trimmed) : MiniJson.Quote(trimmed);
+            string payload = "{\"body\":" + bodyJson + "}";
+            string resp = SendRequest(s, "POST", ApiPrefix(s) + "/issue/" + Uri.EscapeDataString(jiraKey) + "/comment", payload);
+            Dictionary<string, object> created = MiniJson.Deserialize(resp) as Dictionary<string, object>;
+            JiraCommentItem parsed = ParseCommentDict(created);
+            if (parsed == null)
+            {
+                parsed = new JiraCommentItem
+                {
+                    Id = "",
+                    Author = "Sen",
+                    Body = trimmed,
+                    Created = DateTime.Now.ToString("dd MMM, HH:mm")
+                };
+            }
+            return parsed;
+        }
+
+        public static JiraCommentItem UpdateComment(AppSettings s, string jiraKey, string commentId, string newText)
+        {
+            string trimmed = (newText ?? "").Trim();
+            if (string.IsNullOrEmpty(trimmed))
+            {
+                throw new Exception("Yorum boş olamaz.");
+            }
+            if (string.IsNullOrEmpty(commentId))
+            {
+                throw new Exception("Yorum kimliği bulunamadı.");
+            }
+
+            string bodyJson = IsCloud(s) ? TextToAdfJson(trimmed) : MiniJson.Quote(trimmed);
+            string payload = "{\"body\":" + bodyJson + "}";
+            string resp = SendRequest(s, "PUT", ApiPrefix(s) + "/issue/" + Uri.EscapeDataString(jiraKey) + "/comment/" + Uri.EscapeDataString(commentId), payload);
+            Dictionary<string, object> updated = MiniJson.Deserialize(resp) as Dictionary<string, object>;
+            JiraCommentItem parsed = ParseCommentDict(updated);
+            if (parsed == null)
+            {
+                parsed = new JiraCommentItem
+                {
+                    Id = commentId,
+                    Author = "Sen",
+                    Body = trimmed,
+                    Created = DateTime.Now.ToString("dd MMM, HH:mm")
+                };
+            }
+            return parsed;
+        }
+
+        private static JiraCommentItem ParseCommentDict(Dictionary<string, object> cd)
+        {
+            if (cd == null) return null;
+            JiraCommentItem c = new JiraCommentItem();
+            c.Id = DictStr(cd, "id", "");
+            Dictionary<string, object> author = cd.ContainsKey("author") ? cd["author"] as Dictionary<string, object> : null;
+            c.Author = author != null ? DictStr(author, "displayName", DictStr(author, "name", "Kullanıcı")) : "Kullanıcı";
+            c.Body = ExtractDescriptionText(cd.ContainsKey("body") ? cd["body"] : null);
+            string createdRaw = DictStr(cd, "created", "");
+            DateTime dt;
+            if (!string.IsNullOrEmpty(createdRaw) && DateTime.TryParse(createdRaw, out dt))
+            {
+                c.Created = dt.ToLocalTime().ToString("dd MMM, HH:mm");
+            }
+            else
+            {
+                c.Created = "";
+            }
+            return c;
+        }
+
         private static string MapJiraPriorityToLocal(string jiraPriorityLower)
         {
             if (jiraPriorityLower.Contains("highest") || jiraPriorityLower.Contains("high") ||
